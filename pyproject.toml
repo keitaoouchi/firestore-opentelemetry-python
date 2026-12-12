@@ -49,8 +49,10 @@ lint = [
 firestore = "opentelemetry.instrumentation.firestore:FirestoreInstrumentor"
 
 [project.urls]
-Homepage = "https://github.com/keitaoouchi/firestore-opentelemetry/tree/main/python"
-Repository = "https://github.com/keitaoouchi/firestore-opentelemetry"
+# Repository is the read-only mirror of python/; development and issues are in the monorepo.
+Homepage = "https://github.com/keitaoouchi/firestore-opentelemetry-python"
+Repository = "https://github.com/keitaoouchi/firestore-opentelemetry-python"
+Issues = "https://github.com/keitaoouchi/firestore-opentelemetry/issues"
 
 [tool.hatch.version]
 path = "src/opentelemetry/instrumentation/firestore/version.py"

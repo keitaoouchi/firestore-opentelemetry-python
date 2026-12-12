@@ -4,8 +4,12 @@ OpenTelemetry instrumentation for [google-cloud-firestore](https://pypi.org/proj
 
 > Status: early development.
 
+> Development happens in the [firestore-opentelemetry](https://github.com/keitaoouchi/firestore-opentelemetry) monorepo, next to the Ruby,
+> Python and PHP packages. Its `python/` directory is mirrored, read-only, to
+> [firestore-opentelemetry-python](https://github.com/keitaoouchi/firestore-opentelemetry-python). Please open issues and pull requests in the monorepo.
+
 It emits two layers of spans, using the same span names and `gcp.firestore.*` attributes
-as the official Java and Node.js clients and the [Ruby gem](../ruby) in this repository:
+as the official Java and Node.js clients and the [Ruby gem](https://github.com/keitaoouchi/firestore-opentelemetry-ruby):
 
 ```
 DocumentReference.Set          (internal)  operation span: one per public API call
@@ -80,7 +84,7 @@ User-supplied attributes take precedence over generated ones.
 | `BatchGetDocuments`, `RunQuery`, `RunAggregationQuery`, `ListDocuments`, `ListCollectionIds`, `PartitionQuery`, `ExecutePipeline` (google-cloud-firestore 2.22.0 and later), `BeginTransaction`, `Commit`, `Rollback`, `BatchWrite` | client | every call of the generated `FirestoreClient` / `FirestoreAsyncClient` |
 
 Which operations get a span, and why, is decided for all languages at once; see
-[Supported operations](../README.md#supported-operations). Vector queries (`find_nearest`)
+[Supported operations](https://github.com/keitaoouchi/firestore-opentelemetry#supported-operations). Vector queries (`find_nearest`)
 and pipelines (`client.pipeline()`) get RPC spans only. With RPC spans on, the internal
 `PartitionQuery` span holds a client span of the same name.
 
