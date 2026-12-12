@@ -110,6 +110,17 @@ class TestDocumentOperations(InstrumentedTestCase):
             self.assertEqual(span.status.status_code, trace.StatusCode.ERROR, name)
             self.assertEqual(span.attributes["error.type"], "RuntimeError")
 
+    def test_error_type_names_the_module_of_a_library_exception(self) -> None:
+        self.fake.fail_next["Commit"] = exceptions.ServiceUnavailable("down")
+
+        with self.assertRaises(exceptions.ServiceUnavailable):
+            self.db.document("users/alice").set({"name": "A"})
+
+        self.assertEqual(
+            self.span("Commit").attributes["error.type"],
+            "google.api_core.exceptions.ServiceUnavailable",
+        )
+
 
 class TestTransactions(InstrumentedTestCase):
     def test_run_wraps_begin_reads_and_commit(self) -> None:

@@ -143,4 +143,15 @@ def record_error(span: Span, exc: BaseException) -> None:
     if span.is_recording():
         span.record_exception(exc)
         span.set_status(Status(StatusCode.ERROR, f"{type(exc).__name__}: {exc}"))
-        span.set_attribute("error.type", type(exc).__qualname__)
+        span.set_attribute("error.type", error_type(exc))
+
+
+def error_type(exc: BaseException) -> str:
+    """The exception's class name with its module, as the SDK writes exception.type.
+
+    Built-in exceptions keep their bare name (``ValueError``, not ``builtins.ValueError``).
+    """
+    cls = type(exc)
+    if cls.__module__ == "builtins":
+        return cls.__qualname__
+    return f"{cls.__module__}.{cls.__qualname__}"
