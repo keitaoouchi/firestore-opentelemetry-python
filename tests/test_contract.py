@@ -16,17 +16,24 @@ from google.cloud.firestore_v1.base_client import BaseClient
 from google.cloud.firestore_v1.base_transaction import BaseTransaction
 from google.cloud.firestore_v1.transaction import _Transactional
 
-from opentelemetry.instrumentation.firestore._patches import OPERATIONS, RPCS
+from opentelemetry.instrumentation.firestore._patches import OPERATIONS, RPCS, available
+
+
+def _require(entry) -> None:
+    if not available(entry):
+        pytest.skip(f"not in this google-cloud-firestore; expected from {entry.since}")
 
 
 @pytest.mark.parametrize("op", OPERATIONS, ids=lambda op: f"{op.module}:{op.method}")
 def test_every_wrapped_method_exists(op):
+    _require(op)
     owner = getattr(importlib.import_module(op.module), op.owner)
     assert callable(inspect.getattr_static(owner, op.attribute))
 
 
-@pytest.mark.parametrize("target", [t for rpc in RPCS for t in rpc.targets()], ids=lambda t: t[1])
-def test_every_wrapped_rpc_exists(target):
+@pytest.mark.parametrize("rpc, target", [pytest.param(rpc, t, id=t[1]) for rpc in RPCS for t in rpc.targets()])
+def test_every_wrapped_rpc_exists(rpc, target):
+    _require(rpc)
     module, method = target
     owner, attr = method.split(".")
     assert callable(inspect.getattr_static(getattr(importlib.import_module(module), owner), attr))
@@ -52,6 +59,15 @@ def test_stream_generators_keep_their_inner_generator():
         instance = cls(iter(()), None)
         assert hasattr(instance, "_generator")
         assert hasattr(instance, "_explain_options")
+
+
+def test_partition_queries_are_generators():
+    """The span opens on the first partition and closes on the last."""
+    from google.cloud.firestore_v1.async_query import AsyncCollectionGroup
+    from google.cloud.firestore_v1.query import CollectionGroup
+
+    assert inspect.isgeneratorfunction(CollectionGroup.get_partitions)
+    assert inspect.isasyncgenfunction(AsyncCollectionGroup.get_partitions)
 
 
 def test_client_settings_used_for_attributes():

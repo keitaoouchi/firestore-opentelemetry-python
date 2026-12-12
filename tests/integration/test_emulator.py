@@ -152,3 +152,19 @@ def test_bulk_writer_batches_keep_their_parent(exporter, collection_id):
     assert lines.count("BulkWriter.Commit > BatchWrite") == 2
     commits = [s for s in exporter.get_finished_spans() if s.name == "BulkWriter.Commit"]
     assert {c.parent.span_id for c in commits} == {parent.get_span_context().span_id}
+
+
+def test_vector_queries_get_rpc_spans_only(exporter, collection_id):
+    from google.cloud.firestore_v1.base_vector_query import DistanceMeasure
+    from google.cloud.firestore_v1.vector import Vector
+
+    db = firestore.Client(project=PROJECT)
+    places = db.collection(collection_id)
+    places.document("near").set({"at": Vector([1.0, 1.0])})
+    places.document("far").set({"at": Vector([9.0, 9.0])})
+    exporter.clear()
+
+    nearest = places.find_nearest("at", Vector([0.0, 0.0]), distance_measure=DistanceMeasure.EUCLIDEAN, limit=1)
+    assert [d.id for d in nearest.get()] == ["near"]
+
+    assert tree(exporter) == ["- > RunQuery"]

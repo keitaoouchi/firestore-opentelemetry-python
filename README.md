@@ -71,11 +71,18 @@ User-supplied attributes take precedence over generated ones.
 | `CollectionReference.Add` / `.ListDocuments` | internal | `CollectionReference.add`, `.list_documents` |
 | `Query.Get` | internal | `Query.get` and `.stream` (and the same on collections), when iterated |
 | `AggregationQuery.Get` | internal | `AggregationQuery.get` and `.stream`, when iterated |
+| `PartitionQuery` | internal | `CollectionGroup.get_partitions`, when iterated |
 | `Batch.Commit` | internal | `WriteBatch.commit` |
 | `Transaction.Run` | internal | a function decorated with `@firestore.transactional` / `@firestore.async_transactional` |
 | `Transaction.Get.Document` / `.Query` / `.Documents` / `.AggregationQuery` | internal | `Transaction.get`, `.get_all`, and reads given `transaction=` (`DocumentReference.get`, `Query.get` / `.stream`, `AggregationQuery.get` / `.stream`, `Client.get_all`), when iterated |
 | `BulkWriter.Commit` | internal | each batch a `BulkWriter` sends, on its worker thread |
-| `BatchGetDocuments`, `RunQuery`, `RunAggregationQuery`, `ListDocuments`, `ListCollectionIds`, `PartitionQuery`, `BeginTransaction`, `Commit`, `Rollback`, `BatchWrite` | client | every call of the generated `FirestoreClient` / `FirestoreAsyncClient` |
+| `BatchGetDocuments`, `RunQuery`, `RunAggregationQuery`, `ListDocuments`, `ListCollectionIds`, `PartitionQuery`, `ExecutePipeline` (google-cloud-firestore 2.22.0 and later), `BeginTransaction`, `Commit`, `Rollback`, `BatchWrite` | client | every call of the generated `FirestoreClient` / `FirestoreAsyncClient` |
+
+Operation spans use the names the Java and Node.js clients use, so one dashboard covers
+all three. An operation gets one only when both clients name it. Vector queries
+(`find_nearest`), which neither names, and pipelines (`client.pipeline()`), which only Java
+names, get RPC spans only. `PartitionQuery` is the name both clients use for the operation, so
+with RPC spans on, an internal `PartitionQuery` span holds a client span of the same name.
 
 Each retry of a transaction adds an `Initiate transaction retry` event to `Transaction.Run`.
 
@@ -118,7 +125,7 @@ the generator later would restore a context whose span has already ended.
 
 ## Not yet
 
-- Vector queries, pipeline queries, partition queries, and `recursive_delete` get RPC spans only.
+- `recursive_delete` gets RPC spans only.
 
 ## Development
 

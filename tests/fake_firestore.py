@@ -17,7 +17,7 @@ from google.cloud.firestore_v1.services.firestore.client import FirestoreClient
 from google.cloud.firestore_v1.services.firestore.transports.base import (
     FirestoreTransport,
 )
-from google.cloud.firestore_v1.types import aggregation_result, document, write
+from google.cloud.firestore_v1.types import aggregation_result, document, query, write
 from google.cloud.firestore_v1.types import firestore as fs
 from google.protobuf import timestamp_pb2
 from google.rpc import status_pb2
@@ -86,6 +86,8 @@ class FakeFirestore:
                 "begin_transaction": self._begin_transaction,
                 "rollback": self._rollback,
                 "batch_write": self._batch_write,
+                "partition_query": self._partition_query,
+                "execute_pipeline": self._execute_pipeline,
             }
         )
         self.client._firestore_api_internal = FirestoreClient(transport=transport)
@@ -158,6 +160,19 @@ class FakeFirestore:
             write_results=[write.WriteResult(update_time=_now()) for _ in request.writes],
             status=[status_pb2.Status(code=0) for _ in request.writes],
         )
+
+    def _partition_query(self, request: Any) -> fs.PartitionQueryResponse:
+        """Splits the collection group at every document after the first."""
+        self._record("PartitionQuery")
+        names = sorted(self.documents)[1 : request.partition_count]
+        cursors = [query.Cursor(values=[document.Value(reference_value=name)]) for name in names]
+        return fs.PartitionQueryResponse(partitions=cursors)
+
+    def _execute_pipeline(self, request: Any) -> Iterator[Any]:
+        """Returns every stored document, whatever the pipeline asks for."""
+        self._record("ExecutePipeline")
+        docs = [self._doc(name) for name in sorted(self.documents)]
+        yield fs.ExecutePipelineResponse(results=docs, execution_time=_now())
 
 
 def _value(v: Any) -> document.Value:

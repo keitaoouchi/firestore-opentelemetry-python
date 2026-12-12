@@ -8,15 +8,18 @@ tests check that every entry still exists upstream.
 from __future__ import annotations
 
 import importlib
+import importlib.metadata
 import inspect
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache
 from typing import Any, Literal
 
 from opentelemetry.instrumentation.utils import is_instrumentation_enabled, unwrap
 from opentelemetry.trace import Span, SpanKind
 from opentelemetry.util.types import AttributeValue
+from packaging.version import Version
 from wrapt import wrap_function_wrapper
 
 from opentelemetry import context as context_api
@@ -63,6 +66,9 @@ class Traced:
     in_transaction: str = ""
     # Transaction.get takes a document or a query; name the span after it.
     by_target: bool = False
+    # First google-cloud-firestore release that has this method; older
+    # releases are left alone.
+    since: str = ""
 
     @property
     def owner(self) -> str:
@@ -80,12 +86,23 @@ class Rpc:
     method: str  # FirestoreClient / FirestoreAsyncClient method
     span_name: str
     stream: bool = False
+    since: str = ""  # as in Traced
 
     def targets(self) -> tuple[tuple[str, str], ...]:
         return (
             (f"{_GAPIC}.client", f"FirestoreClient.{self.method}"),
             (f"{_GAPIC}.async_client", f"FirestoreAsyncClient.{self.method}"),
         )
+
+
+@cache
+def _firestore_version() -> Version:
+    return Version(importlib.metadata.version("google-cloud-firestore"))
+
+
+def available(entry: Traced | Rpc) -> bool:
+    """Whether the installed google-cloud-firestore has this method."""
+    return not entry.since or _firestore_version() >= Version(entry.since)
 
 
 def _sync_and_async(module: str, owner: str, attr: str, span_name: str, **kw: Any) -> tuple[Traced, Traced]:
@@ -141,6 +158,10 @@ OPERATIONS: tuple[Traced, ...] = (
     *(Traced(f"{_FS}.bulk_writer", f"{cls}.__init__", "", shape="bulk_capture") for cls in _BULK_OPERATIONS),
     Traced(f"{_FS}.bulk_writer", "BulkWriter._send_batch", "", shape="bulk_handoff"),
     Traced(f"{_FS}.bulk_batch", "BulkWriteBatch.commit", "BulkWriter.Commit", shape="bulk_commit"),
+    # Only operations that both the Java and Node.js clients name get a span,
+    # so one dashboard covers every language. Vector queries (named by
+    # neither) and pipelines (named by Java only) keep their RPC spans.
+    *_sync_and_async("query", "CollectionGroup", "get_partitions", "PartitionQuery", shape="lazy"),
     Traced(f"{_FS}.transaction", "_Transactional.__call__", "Transaction.Run", shape="transaction"),
     Traced(f"{_FS}.async_transaction", "_AsyncTransactional.__call__", "Transaction.Run", shape="transaction"),
     Traced(f"{_FS}.transaction", "_Transactional._pre_commit", "", shape="transaction_attempt"),
@@ -158,21 +179,22 @@ RPCS: tuple[Rpc, ...] = (
     Rpc("list_collection_ids", "ListCollectionIds"),
     Rpc("partition_query", "PartitionQuery"),
     Rpc("batch_write", "BatchWrite"),
+    Rpc("execute_pipeline", "ExecutePipeline", stream=True, since="2.22.0"),
 )
 
 
 def instrument(recorder: Recorder) -> None:
-    for op in OPERATIONS:
+    for op in filter(available, OPERATIONS):
         wrap_function_wrapper(op.module, op.method, _operation_wrapper(recorder, op))
-    for rpc in RPCS:
+    for rpc in filter(available, RPCS):
         for module, method in rpc.targets():
             wrap_function_wrapper(module, method, _rpc_wrapper(recorder, rpc))
 
 
 def uninstrument() -> None:
-    for op in OPERATIONS:
+    for op in filter(available, OPERATIONS):
         unwrap(getattr(importlib.import_module(op.module), op.owner), op.attribute)
-    for rpc in RPCS:
+    for rpc in filter(available, RPCS):
         for module, method in rpc.targets():
             owner, attr = method.split(".")
             unwrap(getattr(importlib.import_module(module), owner), attr)
