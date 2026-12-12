@@ -1,0 +1,67 @@
+"""The contract with google-cloud-firestore internals the instrumentation relies on.
+
+When an upgrade breaks one of these, the instrumentation would silently stop
+producing spans; this suite turns that into a failing test instead.
+"""
+
+from __future__ import annotations
+
+import importlib
+import inspect
+
+import pytest
+from google.cloud.firestore_v1 import async_stream_generator, stream_generator
+from google.cloud.firestore_v1.async_transaction import _AsyncTransactional
+from google.cloud.firestore_v1.base_client import BaseClient
+from google.cloud.firestore_v1.base_transaction import BaseTransaction
+from google.cloud.firestore_v1.transaction import _Transactional
+
+from opentelemetry.instrumentation.firestore._patches import OPERATIONS, RPCS
+
+
+@pytest.mark.parametrize("op", OPERATIONS, ids=lambda op: f"{op.module}:{op.method}")
+def test_every_wrapped_method_exists(op):
+    owner = getattr(importlib.import_module(op.module), op.owner)
+    assert callable(inspect.getattr_static(owner, op.attribute))
+
+
+@pytest.mark.parametrize("target", [t for rpc in RPCS for t in rpc.targets()], ids=lambda t: t[1])
+def test_every_wrapped_rpc_exists(target):
+    module, method = target
+    owner, attr = method.split(".")
+    assert callable(inspect.getattr_static(getattr(importlib.import_module(module), owner), attr))
+
+
+@pytest.mark.parametrize(
+    "module, owner",
+    [
+        ("query", "Query"),
+        ("async_query", "AsyncQuery"),
+        ("aggregation", "AggregationQuery"),
+        ("async_aggregation", "AsyncAggregationQuery"),
+    ],
+)
+def test_get_is_built_on_stream(module, owner):
+    """Only stream() is wrapped; get() must go through it to be traced."""
+    cls = getattr(importlib.import_module(f"google.cloud.firestore_v1.{module}"), owner)
+    assert "self.stream(" in inspect.getsource(cls.get)
+
+
+def test_stream_generators_keep_their_inner_generator():
+    for cls in (stream_generator.StreamGenerator, async_stream_generator.AsyncStreamGenerator):
+        instance = cls(iter(()), None)
+        assert hasattr(instance, "_generator")
+        assert hasattr(instance, "_explain_options")
+
+
+def test_client_settings_used_for_attributes():
+    assert isinstance(inspect.getattr_static(BaseClient, "_target"), property)
+    assert "self._database = database" in inspect.getsource(BaseClient.__init__)
+
+
+def test_transaction_state_used_for_attributes_and_retries():
+    source = inspect.getsource(BaseTransaction.__init__)
+    assert "_max_attempts" in source and "_read_only" in source
+    for cls in (_Transactional, _AsyncTransactional):
+        assert "self._pre_commit(" in inspect.getsource(cls.__call__)
+        assert "self.retry_id" in inspect.getsource(cls._pre_commit)

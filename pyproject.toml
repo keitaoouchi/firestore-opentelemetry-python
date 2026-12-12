@@ -1,0 +1,65 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "firestore-opentelemetry"
+dynamic = ["version"]
+description = "OpenTelemetry instrumentation for google-cloud-firestore"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+authors = [{ name = "Keita Oouchi" }]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Typing :: Typed",
+]
+dependencies = [
+  "opentelemetry-api ~= 1.12",
+  "opentelemetry-instrumentation >= 0.48b0",
+  "wrapt >= 1.14",
+]
+
+[project.optional-dependencies]
+instruments = ["google-cloud-firestore >= 2.20.0, < 3"]
+
+[dependency-groups]
+test = [
+  "google-cloud-firestore >= 2.20.0, < 3",
+  "opentelemetry-sdk",
+  "opentelemetry-test-utils",
+  "pytest",
+  "pytest-asyncio",
+]
+
+[project.entry-points.opentelemetry_instrumentor]
+firestore = "opentelemetry.instrumentation.firestore:FirestoreInstrumentor"
+
+[project.urls]
+Homepage = "https://github.com/keitaoouchi/firestore-opentelemetry/tree/main/python"
+Repository = "https://github.com/keitaoouchi/firestore-opentelemetry"
+
+[tool.hatch.version]
+path = "src/opentelemetry/instrumentation/firestore/version.py"
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/opentelemetry"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 120
