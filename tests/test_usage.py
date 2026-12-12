@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from typing import Any, ClassVar
 
+from google.api_core import exceptions
 from google.cloud import firestore
+from google.cloud.firestore_v1.document import DocumentReference
+from google.cloud.firestore_v1.services.firestore.client import FirestoreClient
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.test.test_base import TestBase
 from opentelemetry.trace import SpanKind
@@ -139,8 +142,6 @@ class TestTransactions(InstrumentedTestCase):
         self.assertEqual(run.status.status_code, trace.StatusCode.ERROR)
 
     def test_each_retry_adds_an_event(self) -> None:
-        from google.api_core import exceptions
-
         self.fake.fail_next["Commit"] = exceptions.Aborted("contention")
 
         @firestore.transactional
@@ -283,9 +284,6 @@ class TestLifecycle(TestBase):
         self.assertEqual(len(self.get_finished_spans()), 0)
 
     def test_uninstrument_restores_the_original_methods(self) -> None:
-        from google.cloud.firestore_v1.document import DocumentReference
-        from google.cloud.firestore_v1.services.firestore.client import FirestoreClient
-
         original_get, original_commit = DocumentReference.get, FirestoreClient.commit
         FirestoreInstrumentor().instrument(tracer_provider=self.tracer_provider)
         self.assertIsNot(DocumentReference.get, original_get)

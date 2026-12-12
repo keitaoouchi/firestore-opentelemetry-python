@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from opentelemetry.trace import Link, Span, SpanKind, Status, StatusCode, Tracer
 from opentelemetry.util.types import AttributeValue
@@ -64,7 +64,7 @@ class Target:
 
 def _field(request: Any, name: str) -> Any:
     if isinstance(request, Mapping):
-        return request.get(name)
+        return cast("Mapping[str, Any]", request).get(name)
     return getattr(request, name, None)
 
 
@@ -123,7 +123,7 @@ class Recorder:
     @contextmanager
     def operation(
         self, name: str, attributes: Mapping[str, AttributeValue], links: Sequence[Link] = ()
-    ) -> Iterator[Span]:
+    ) -> Generator[Span, None, None]:
         with self.tracer.start_as_current_span(
             name,
             kind=SpanKind.INTERNAL,

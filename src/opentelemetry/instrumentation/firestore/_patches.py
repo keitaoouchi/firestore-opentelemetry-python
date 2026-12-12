@@ -14,7 +14,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from opentelemetry.instrumentation.utils import is_instrumentation_enabled, unwrap
 from opentelemetry.trace import Span, SpanKind
@@ -287,13 +287,17 @@ def _rewrap_lazy(results: Any, start: Callable[[], Span | None], finish: Callabl
     so the span goes around the generator inside them and a new wrapper of
     the same type is returned.
     """
-    from google.cloud.firestore_v1.async_stream_generator import AsyncStreamGenerator
-    from google.cloud.firestore_v1.stream_generator import StreamGenerator
+    # Imported here, not at the top: this module must import without
+    # google-cloud-firestore installed, so the instrumentor can report it missing.
+    from google.cloud.firestore_v1.async_stream_generator import AsyncStreamGenerator  # noqa: PLC0415
+    from google.cloud.firestore_v1.stream_generator import StreamGenerator  # noqa: PLC0415
 
     if isinstance(results, StreamGenerator):
-        return StreamGenerator(lazy_span(start, results._generator, finish), results._explain_options)
+        stream = cast("StreamGenerator[Any]", results)
+        return StreamGenerator(lazy_span(start, stream._generator, finish), stream._explain_options)
     if isinstance(results, AsyncStreamGenerator):
-        return AsyncStreamGenerator(lazy_span_async(start, results._generator, finish), results._explain_options)
+        astream = cast("AsyncStreamGenerator[Any]", results)
+        return AsyncStreamGenerator(lazy_span_async(start, astream._generator, finish), astream._explain_options)
     if inspect.isasyncgen(results):
         return lazy_span_async(start, results, finish)
     if inspect.isgenerator(results):
@@ -403,7 +407,8 @@ def _bulk_wrapper(recorder: Recorder, op: Traced) -> Callable[..., Any]:
             if not is_instrumentation_enabled():
                 return wrapped(*args, **kwargs)
             parent = trace.get_current_span().get_span_context()
-            links, seen = [], {parent.span_id}
+            links: list[trace.Link] = []
+            seen = {parent.span_id}
             for ctx in contexts[1:]:
                 sc = trace.get_current_span(ctx).get_span_context()
                 if sc.is_valid and sc.span_id not in seen:

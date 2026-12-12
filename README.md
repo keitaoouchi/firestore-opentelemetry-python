@@ -52,12 +52,12 @@ from opentelemetry import context
 from opentelemetry.instrumentation import firestore as fs
 
 with fs.use_attributes({"app.tenant_id": tenant.id}):
-    db.document(f"users/{uid}").get()   # every Firestore span here gets app.tenant_id
+    db.document(f"users/{uid}").get()  # every Firestore span here gets app.tenant_id
 
-ctx = fs.set_attributes({"app.job": "nightly"})   # returns a new Context; the current one is unchanged
+ctx = fs.set_attributes({"app.job": "nightly"})  # returns a new Context; the current one is unchanged
 token = context.attach(ctx)
 
-fs.get_attributes()   # the attributes in the current context
+fs.get_attributes()  # the attributes in the current context
 ```
 
 User-supplied attributes take precedence over generated ones.
@@ -130,8 +130,10 @@ the generator later would restore a context whose span has already ended.
 ## Development
 
 ```sh
-python -m venv .venv && .venv/bin/pip install -e . --group test
+python -m venv .venv && .venv/bin/pip install -e . --group test --group lint
 .venv/bin/pytest                      # unit tests: the real library on a fake transport
+.venv/bin/ruff check && .venv/bin/ruff format --check   # lint and formatting
+.venv/bin/pyright                     # type check (strict)
 
 # integration tests against the Firestore emulator
 npx firebase-tools setup:emulators:firestore

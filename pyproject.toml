@@ -40,6 +40,10 @@ test = [
   "pytest",
   "pytest-asyncio",
 ]
+lint = [
+  "pyright == 1.1.414",
+  "ruff == 0.17.7",
+]
 
 [project.entry-points.opentelemetry_instrumentor]
 firestore = "opentelemetry.instrumentation.firestore:FirestoreInstrumentor"
@@ -62,5 +66,34 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
+# Lint and format settings follow opentelemetry-python-contrib's root pyproject.toml.
 [tool.ruff]
+target-version = "py310"
 line-length = 120
+
+[tool.ruff.lint]
+extend-select = [
+  "I",   # isort
+  "F",   # pyflakes
+  "E",   # pycodestyle errors
+  "W",   # pycodestyle warnings
+  "PLC", # pylint convention
+  "PLE", # pylint error
+  "Q",   # flake8-quotes
+  "A",   # flake8-builtins
+  "TID", # flake8-tidy-imports
+  "UP",  # pyupgrade: use syntax the oldest supported Python already has
+  "B",   # flake8-bugbear: likely bugs
+]
+
+[tool.ruff.format]
+docstring-code-format = true
+
+# Strict mode, as opentelemetry-python-contrib applies to the packages it has
+# brought under pyright. The package ships py.typed, so its types are public.
+[tool.pyright]
+include = ["src"]
+typeCheckingMode = "strict"
+pythonVersion = "3.10"
+# Instrumentation reaches into the client's private attributes by necessity.
+reportPrivateUsage = false

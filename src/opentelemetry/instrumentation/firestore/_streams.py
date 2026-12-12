@@ -37,7 +37,7 @@ def _step_context(span: Span) -> context_api.Context:
 FinishSpan = Callable[[Span, int], None]
 
 
-def lazy_span(start: StartSpan, inner: Iterator[T], finish: FinishSpan) -> Generator[T, Any, Any]:
+def lazy_span(start: StartSpan, inner: Generator[T, Any, Any], finish: FinishSpan) -> Generator[T, Any, Any]:
     """Wrap ``inner`` so a span covers its iteration.
 
     The span starts on the first ``next()``, so it gets the context current

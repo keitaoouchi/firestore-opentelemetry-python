@@ -11,9 +11,12 @@ import inspect
 
 import pytest
 from google.cloud.firestore_v1 import async_stream_generator, stream_generator
+from google.cloud.firestore_v1.async_query import AsyncCollectionGroup
 from google.cloud.firestore_v1.async_transaction import _AsyncTransactional
 from google.cloud.firestore_v1.base_client import BaseClient
 from google.cloud.firestore_v1.base_transaction import BaseTransaction
+from google.cloud.firestore_v1.bulk_writer import BulkWriter
+from google.cloud.firestore_v1.query import CollectionGroup
 from google.cloud.firestore_v1.transaction import _Transactional
 
 from opentelemetry.instrumentation.firestore._patches import OPERATIONS, RPCS, available
@@ -63,9 +66,6 @@ def test_stream_generators_keep_their_inner_generator():
 
 def test_partition_queries_are_generators():
     """The span opens on the first partition and closes on the last."""
-    from google.cloud.firestore_v1.async_query import AsyncCollectionGroup
-    from google.cloud.firestore_v1.query import CollectionGroup
-
     assert inspect.isgeneratorfunction(CollectionGroup.get_partitions)
     assert inspect.isasyncgenfunction(AsyncCollectionGroup.get_partitions)
 
@@ -97,8 +97,6 @@ def test_transaction_get_takes_ref_or_query(op):
 
 
 def test_bulk_writer_hands_batches_and_operations_to_send_batch():
-    from google.cloud.firestore_v1.bulk_writer import BulkWriter
-
     parameters = list(inspect.signature(inspect.unwrap(BulkWriter._send_batch)).parameters)
     assert parameters[1:3] == ["batch", "operations"]
     assert "batch.commit()" in inspect.getsource(BulkWriter._send)

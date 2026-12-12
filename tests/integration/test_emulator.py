@@ -10,6 +10,8 @@ import uuid
 
 import pytest
 from google.cloud import firestore
+from google.cloud.firestore_v1.base_vector_query import DistanceMeasure
+from google.cloud.firestore_v1.vector import Vector
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -157,9 +159,6 @@ def test_bulk_writer_batches_keep_their_parent(exporter, collection_id):
 
 
 def test_vector_queries_get_rpc_spans_only(exporter, collection_id):
-    from google.cloud.firestore_v1.base_vector_query import DistanceMeasure
-    from google.cloud.firestore_v1.vector import Vector
-
     db = firestore.Client(project=PROJECT)
     places = db.collection(collection_id)
     places.document("near").set({"at": Vector([1.0, 1.0])})
