@@ -162,6 +162,9 @@ OPERATIONS: tuple[Traced, ...] = (
     # so one dashboard covers every language. Vector queries (named by
     # neither) and pipelines (named by Java only) keep their RPC spans.
     *_sync_and_async("query", "CollectionGroup", "get_partitions", "PartitionQuery", shape="lazy"),
+    # @transactional commits and, on failure, rolls back through these.
+    *_sync_and_async("transaction", "Transaction", "_commit", "Transaction.Commit"),
+    *_sync_and_async("transaction", "Transaction", "_rollback", "Transaction.Rollback"),
     Traced(f"{_FS}.transaction", "_Transactional.__call__", "Transaction.Run", shape="transaction"),
     Traced(f"{_FS}.async_transaction", "_AsyncTransactional.__call__", "Transaction.Run", shape="transaction"),
     Traced(f"{_FS}.transaction", "_Transactional._pre_commit", "", shape="transaction_attempt"),

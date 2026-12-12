@@ -77,7 +77,8 @@ def test_sync_reads_writes_and_transactions(exporter, collection_id):
         "Transaction.Run > BeginTransaction",
         "Transaction.Run > Transaction.Get.Document",
         "Transaction.Get.Document > BatchGetDocuments",
-        "Transaction.Run > Commit",
+        "Transaction.Run > Transaction.Commit",
+        "Transaction.Commit > Commit",
     ]
     spans = {s.name: s for s in exporter.get_finished_spans()}
     assert spans["Query.Get"].attributes["gcp.firestore.doc_count"] == 2
@@ -134,7 +135,8 @@ async def test_async_reads_writes_and_transactions(exporter, collection_id):
         "Transaction.Run > BeginTransaction",
         "Transaction.Run > Transaction.Get.Document",
         "Transaction.Get.Document > BatchGetDocuments",
-        "Transaction.Run > Commit",
+        "Transaction.Run > Transaction.Commit",
+        "Transaction.Commit > Commit",
     ]
 
 

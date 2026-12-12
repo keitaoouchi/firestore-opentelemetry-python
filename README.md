@@ -74,15 +74,15 @@ User-supplied attributes take precedence over generated ones.
 | `PartitionQuery` | internal | `CollectionGroup.get_partitions`, when iterated |
 | `Batch.Commit` | internal | `WriteBatch.commit` |
 | `Transaction.Run` | internal | a function decorated with `@firestore.transactional` / `@firestore.async_transactional` |
+| `Transaction.Commit` / `.Rollback` | internal | the commit, and the rollback after a failure, of a `@firestore.transactional` / `@firestore.async_transactional` function |
 | `Transaction.Get.Document` / `.Query` / `.Documents` / `.AggregationQuery` | internal | `Transaction.get`, `.get_all`, and reads given `transaction=` (`DocumentReference.get`, `Query.get` / `.stream`, `AggregationQuery.get` / `.stream`, `Client.get_all`), when iterated |
 | `BulkWriter.Commit` | internal | each batch a `BulkWriter` sends, on its worker thread |
 | `BatchGetDocuments`, `RunQuery`, `RunAggregationQuery`, `ListDocuments`, `ListCollectionIds`, `PartitionQuery`, `ExecutePipeline` (google-cloud-firestore 2.22.0 and later), `BeginTransaction`, `Commit`, `Rollback`, `BatchWrite` | client | every call of the generated `FirestoreClient` / `FirestoreAsyncClient` |
 
-Operation spans use the names the Java and Node.js clients use, so one dashboard covers
-all three. An operation gets one only when both clients name it. Vector queries
-(`find_nearest`), which neither names, and pipelines (`client.pipeline()`), which only Java
-names, get RPC spans only. `PartitionQuery` is the name both clients use for the operation, so
-with RPC spans on, an internal `PartitionQuery` span holds a client span of the same name.
+Which operations get a span, and why, is decided for all languages at once; see
+[Supported operations](../README.md#supported-operations). Vector queries (`find_nearest`)
+and pipelines (`client.pipeline()`) get RPC spans only. With RPC spans on, the internal
+`PartitionQuery` span holds a client span of the same name.
 
 Each retry of a transaction adds an `Initiate transaction retry` event to `Transaction.Run`.
 

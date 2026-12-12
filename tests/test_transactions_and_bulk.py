@@ -43,7 +43,7 @@ class TestTransactionReads(InstrumentedTestCase):
                 "Transaction.Get.Query",
                 "Transaction.Get.Documents",
                 "Transaction.Get.AggregationQuery",
-                "Commit",
+                "Transaction.Commit",
             ],
         )
         self.assertEqual(self.span("Transaction.Get.Documents").attributes["gcp.firestore.doc_count"], 2)

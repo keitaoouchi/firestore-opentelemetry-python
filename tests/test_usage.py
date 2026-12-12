@@ -119,9 +119,24 @@ class TestTransactions(InstrumentedTestCase):
         run = self.span("Transaction.Run")
         self.assertEqual(run.attributes["gcp.firestore.transaction_type"], "READ_WRITE")
         self.assertEqual(run.attributes["gcp.firestore.attempts_allowed"], 5)
-        for child in ("BeginTransaction", "Transaction.Get.Document", "Commit"):
+        for child in ("BeginTransaction", "Transaction.Get.Document", "Transaction.Commit"):
             self.assertEqual(self.span(child).parent.span_id, run.context.span_id, child)
+        self.assertEqual(self.span("Commit").parent.span_id, self.span("Transaction.Commit").context.span_id)
         self.assertEqual(run.events, ())
+
+    def test_a_failing_body_rolls_back_inside_the_run(self) -> None:
+        @firestore.transactional
+        def fail(transaction):
+            transaction.get(self.db.document("users/alice"))
+            raise ValueError("nope")
+
+        with self.assertRaises(ValueError):
+            fail(self.db.transaction())
+
+        run, rollback = self.span("Transaction.Run"), self.span("Transaction.Rollback")
+        self.assertEqual(rollback.parent.span_id, run.context.span_id)
+        self.assertEqual(self.span("Rollback").parent.span_id, rollback.context.span_id)
+        self.assertEqual(run.status.status_code, trace.StatusCode.ERROR)
 
     def test_each_retry_adds_an_event(self) -> None:
         from google.api_core import exceptions
