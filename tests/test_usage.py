@@ -119,7 +119,7 @@ class TestTransactions(InstrumentedTestCase):
         run = self.span("Transaction.Run")
         self.assertEqual(run.attributes["gcp.firestore.transaction_type"], "READ_WRITE")
         self.assertEqual(run.attributes["gcp.firestore.attempts_allowed"], 5)
-        for child in ("BeginTransaction", "DocumentReference.Get", "Commit"):
+        for child in ("BeginTransaction", "Transaction.Get.Document", "Commit"):
             self.assertEqual(self.span(child).parent.span_id, run.context.span_id, child)
         self.assertEqual(run.events, ())
 

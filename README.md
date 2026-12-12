@@ -73,9 +73,22 @@ User-supplied attributes take precedence over generated ones.
 | `AggregationQuery.Get` | internal | `AggregationQuery.get` and `.stream`, when iterated |
 | `Batch.Commit` | internal | `WriteBatch.commit` |
 | `Transaction.Run` | internal | a function decorated with `@firestore.transactional` / `@firestore.async_transactional` |
+| `Transaction.Get.Document` / `.Query` / `.Documents` / `.AggregationQuery` | internal | `Transaction.get`, `.get_all`, and reads given `transaction=` (`DocumentReference.get`, `Query.get` / `.stream`, `AggregationQuery.get` / `.stream`, `Client.get_all`), when iterated |
+| `BulkWriter.Commit` | internal | each batch a `BulkWriter` sends, on its worker thread |
 | `BatchGetDocuments`, `RunQuery`, `RunAggregationQuery`, `ListDocuments`, `ListCollectionIds`, `PartitionQuery`, `BeginTransaction`, `Commit`, `Rollback`, `BatchWrite` | client | every call of the generated `FirestoreClient` / `FirestoreAsyncClient` |
 
 Each retry of a transaction adds an `Initiate transaction retry` event to `Transaction.Run`.
+
+A read inside a transaction gets one span, named for what it reads, whichever way it is called:
+`transaction.get(doc_ref)` and `doc_ref.get(transaction=transaction)` both produce
+`Transaction.Get.Document`. Outside a transaction, `Client.get_all` has no counterpart in the
+other clients and produces only its `BatchGetDocuments` RPC span.
+
+`BulkWriter` sends batches from a thread pool, where the context of the code that enqueued
+the writes is gone. The instrumentation records the context when each write is enqueued and
+restores it around the batch's commit. `BulkWriter.Commit` is parented to the span that enqueued
+the first write in the batch and linked to the spans that enqueued the others, so the trace and
+`use_attributes` carry over to the worker thread.
 
 ### Lazy results
 
@@ -96,7 +109,7 @@ the generator later would restore a context whose span has already ended.
 | `db.collection.name` | document, collection and query operations | the collection ID, e.g. `notes` for `users/alice/notes/n1` |
 | `gcp.resource.name` | all | `//firestore.googleapis.com/projects/{project}/databases/{database}` |
 | `gcp.firestore.settings.project_id` / `.database_id` / `.host` | all | from the client's settings |
-| `gcp.firestore.doc_count` | `Query.Get` | documents returned |
+| `gcp.firestore.doc_count` | `Query.Get`, `Transaction.Get.Query`, `.Documents`, `.Document` | documents returned |
 | `gcp.firestore.response_count` | streaming RPC spans | responses received |
 | `gcp.firestore.transaction_type` | `Transaction.Run` | `READ_WRITE` or `READ_ONLY` |
 | `gcp.firestore.attempts_allowed` | `Transaction.Run` | the transaction's `max_attempts` |
@@ -105,9 +118,6 @@ the generator later would restore a context whose span has already ended.
 
 ## Not yet
 
-- `BulkWriter` sends from a thread pool, so its `BatchWrite` RPC spans lose their parent unless
-  `opentelemetry-instrumentation-threading` is installed.
-- Reads through a transaction appear as `DocumentReference.Get` / `Query.Get`, not `Transaction.Get.*`.
 - Vector queries, pipeline queries, partition queries, and `recursive_delete` get RPC spans only.
 
 ## Development

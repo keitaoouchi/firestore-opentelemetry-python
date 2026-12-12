@@ -20,6 +20,7 @@ from google.cloud.firestore_v1.services.firestore.transports.base import (
 from google.cloud.firestore_v1.types import aggregation_result, document, write
 from google.cloud.firestore_v1.types import firestore as fs
 from google.protobuf import timestamp_pb2
+from google.rpc import status_pb2
 
 PROJECT = "demo-project"
 DATABASE = "(default)"
@@ -84,6 +85,7 @@ class FakeFirestore:
                 "commit": self._commit,
                 "begin_transaction": self._begin_transaction,
                 "rollback": self._rollback,
+                "batch_write": self._batch_write,
             }
         )
         self.client._firestore_api_internal = FirestoreClient(transport=transport)
@@ -146,6 +148,16 @@ class FakeFirestore:
 
     def _rollback(self, request: Any) -> None:
         self._record("Rollback")
+
+    def _batch_write(self, request: Any) -> fs.BatchWriteResponse:
+        self._record("BatchWrite")
+        for w in request.writes:
+            if w.update.name:
+                self.documents[w.update.name] = {k: True for k in w.update.fields}
+        return fs.BatchWriteResponse(
+            write_results=[write.WriteResult(update_time=_now()) for _ in request.writes],
+            status=[status_pb2.Status(code=0) for _ in request.writes],
+        )
 
 
 def _value(v: Any) -> document.Value:

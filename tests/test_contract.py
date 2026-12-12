@@ -65,3 +65,24 @@ def test_transaction_state_used_for_attributes_and_retries():
     for cls in (_Transactional, _AsyncTransactional):
         assert "self._pre_commit(" in inspect.getsource(cls.__call__)
         assert "self.retry_id" in inspect.getsource(cls._pre_commit)
+
+
+@pytest.mark.parametrize("op", [op for op in OPERATIONS if op.in_transaction], ids=lambda op: op.method)
+def test_transaction_argument_is_still_called_transaction(op):
+    owner = getattr(importlib.import_module(op.module), op.owner)
+    assert "transaction" in inspect.signature(inspect.getattr_static(owner, op.attribute)).parameters
+
+
+@pytest.mark.parametrize("op", [op for op in OPERATIONS if op.by_target], ids=lambda op: op.method)
+def test_transaction_get_takes_ref_or_query(op):
+    owner = getattr(importlib.import_module(op.module), op.owner)
+    parameters = list(inspect.signature(inspect.getattr_static(owner, op.attribute)).parameters)
+    assert parameters[1] == "ref_or_query"
+
+
+def test_bulk_writer_hands_batches_and_operations_to_send_batch():
+    from google.cloud.firestore_v1.bulk_writer import BulkWriter
+
+    parameters = list(inspect.signature(inspect.unwrap(BulkWriter._send_batch)).parameters)
+    assert parameters[1:3] == ["batch", "operations"]
+    assert "batch.commit()" in inspect.getsource(BulkWriter._send)

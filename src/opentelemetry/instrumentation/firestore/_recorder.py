@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from opentelemetry.trace import Span, SpanKind, Status, StatusCode, Tracer
+from opentelemetry.trace import Link, Span, SpanKind, Status, StatusCode, Tracer
 from opentelemetry.util.types import AttributeValue
 
 from ._attributes import get_attributes
@@ -121,11 +121,14 @@ class Recorder:
         return self.tracer.start_span(name, kind=kind, attributes=attributes)
 
     @contextmanager
-    def operation(self, name: str, attributes: Mapping[str, AttributeValue]) -> Iterator[Span]:
+    def operation(
+        self, name: str, attributes: Mapping[str, AttributeValue], links: Sequence[Link] = ()
+    ) -> Iterator[Span]:
         with self.tracer.start_as_current_span(
             name,
             kind=SpanKind.INTERNAL,
             attributes=attributes,
+            links=links,
             record_exception=False,
             set_status_on_exception=False,
         ) as span:

@@ -22,7 +22,18 @@ from ._recorder import record_error
 
 T = TypeVar("T")
 
-StartSpan = Callable[[], Span]
+StartSpan = Callable[[], "Span | None"]
+
+# Set while a lazy operation fetches its next item. A lazy operation started
+# from inside another (Transaction.get delegating to Client.get_all) skips its
+# own span, so one call produces one operation span.
+IN_LAZY_SPAN = context_api.create_key("firestore-in-lazy-span")
+
+
+def _step_context(span: Span) -> context_api.Context:
+    return context_api.set_value(IN_LAZY_SPAN, True, trace.set_span_in_context(span))
+
+
 FinishSpan = Callable[[Span, int], None]
 
 
@@ -35,10 +46,12 @@ def lazy_span(start: StartSpan, inner: Iterator[T], finish: FinishSpan) -> Gener
     value of ``inner`` (Firestore uses it for explain metrics) is passed on.
     """
     span = start()
+    if span is None:
+        return (yield from inner)
     count = 0
     try:
         while True:
-            token = context_api.attach(trace.set_span_in_context(span))
+            token = context_api.attach(_step_context(span))
             try:
                 item = next(inner)
             except StopIteration as stop:
@@ -59,10 +72,14 @@ def lazy_span(start: StartSpan, inner: Iterator[T], finish: FinishSpan) -> Gener
 async def lazy_span_async(start: StartSpan, inner: AsyncIterator[T], finish: FinishSpan) -> AsyncGenerator[T, None]:
     """The async form of :func:`lazy_span`."""
     span = start()
+    if span is None:
+        async for item in inner:
+            yield item
+        return
     count = 0
     try:
         while True:
-            token = context_api.attach(trace.set_span_in_context(span))
+            token = context_api.attach(_step_context(span))
             try:
                 item = await inner.__anext__()
             except StopAsyncIteration:

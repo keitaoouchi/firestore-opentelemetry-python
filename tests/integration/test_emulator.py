@@ -75,8 +75,8 @@ def test_sync_reads_writes_and_transactions(exporter, collection_id):
         "DocumentReference.ListCollections > ListCollectionIds",
         "- > Transaction.Run",
         "Transaction.Run > BeginTransaction",
-        "Transaction.Run > DocumentReference.Get",
-        "DocumentReference.Get > BatchGetDocuments",
+        "Transaction.Run > Transaction.Get.Document",
+        "Transaction.Get.Document > BatchGetDocuments",
         "Transaction.Run > Commit",
     ]
     spans = {s.name: s for s in exporter.get_finished_spans()}
@@ -132,7 +132,23 @@ async def test_async_reads_writes_and_transactions(exporter, collection_id):
         "DocumentReference.ListCollections > ListCollectionIds",
         "- > Transaction.Run",
         "Transaction.Run > BeginTransaction",
-        "Transaction.Run > DocumentReference.Get",
-        "DocumentReference.Get > BatchGetDocuments",
+        "Transaction.Run > Transaction.Get.Document",
+        "Transaction.Get.Document > BatchGetDocuments",
         "Transaction.Run > Commit",
     ]
+
+
+def test_bulk_writer_batches_keep_their_parent(exporter, collection_id):
+    db = firestore.Client(project=PROJECT)
+    tracer = TracerProvider().get_tracer(__name__)  # a separate provider: only the parent's ID matters
+    with tracer.start_as_current_span("import") as parent:
+        writer = db.bulk_writer()
+        for i in range(25):  # more than one batch of 20
+            writer.set(db.collection(collection_id).document(f"d{i}"), {"i": i})
+        writer.close()
+
+    lines = tree(exporter)
+    assert lines.count("? > BulkWriter.Commit") == 2
+    assert lines.count("BulkWriter.Commit > BatchWrite") == 2
+    commits = [s for s in exporter.get_finished_spans() if s.name == "BulkWriter.Commit"]
+    assert {c.parent.span_id for c in commits} == {parent.get_span_context().span_id}
