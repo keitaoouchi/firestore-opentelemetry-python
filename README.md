@@ -119,7 +119,7 @@ the generator later would restore a context whose span has already ended.
 | `db.operation.name` | all | the span name, e.g. `DocumentReference.Get` or `RunQuery` |
 | `db.collection.name` | document, collection and query operations | the collection ID, e.g. `notes` for `users/alice/notes/n1` |
 | `gcp.resource.name` | all | `//firestore.googleapis.com/projects/{project}/databases/{database}` |
-| `gcp.firestore.settings.project_id` / `.database_id` / `.host` | all | from the client's settings |
+| `gcp.firestore.settings.project_id` / `.database_id` / `.host` | all | from the client's settings; the host includes the port, e.g. `firestore.googleapis.com:443` |
 | `gcp.firestore.doc_count` | `Query.Get`, `Transaction.Get.Query`, `.Documents`, `.Document` | documents returned |
 | `gcp.firestore.response_count` | streaming RPC spans | responses received |
 | `gcp.firestore.transaction_type` | `Transaction.Run` | `READ_WRITE` or `READ_ONLY` |
@@ -148,6 +148,18 @@ FIRESTORE_EMULATOR_HOST=127.0.0.1:8086 .venv/bin/pytest tests/integration
 The unit tests run the real google-cloud-firestore code down to the generated client and replace
 only the transport, so no emulator is needed. The integration suite includes a contract test that
 every method the instrumentation wraps still exists upstream.
+
+Mutation testing checks the unit tests themselves: mutmut makes small changes to the code and
+counts the changes no test notices. CI fails when more survive than `mutation-baseline.json`
+allows, so the number can only go down.
+
+```sh
+.venv/bin/pip install --group mutation
+.venv/bin/mutmut run && .venv/bin/python scripts/mutation_report.py
+.venv/bin/mutmut show <mutant>         # what a surviving mutant changed
+```
+
+Most of today's survivors are in the async code paths, which only the integration suite reaches.
 
 ## License
 

@@ -71,7 +71,7 @@ class TestDocumentOperations(InstrumentedTestCase):
                 "gcp.resource.name": f"//firestore.googleapis.com/projects/{PROJECT}/databases/(default)",
                 "gcp.firestore.settings.project_id": PROJECT,
                 "gcp.firestore.settings.database_id": "(default)",
-                "gcp.firestore.settings.host": "firestore.googleapis.com",
+                "gcp.firestore.settings.host": "firestore.googleapis.com:443",
             },
         )
         rpc = self.span("BatchGetDocuments")

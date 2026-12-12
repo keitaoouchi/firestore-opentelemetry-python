@@ -44,6 +44,9 @@ lint = [
   "pyright == 1.1.414",
   "ruff == 0.17.7",
 ]
+mutation = [
+  "mutmut == 3.10.0",
+]
 
 [project.entry-points.opentelemetry_instrumentor]
 firestore = "opentelemetry.instrumentation.firestore:FirestoreInstrumentor"
@@ -62,6 +65,11 @@ include = ["/src", "/tests"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/opentelemetry"]
+
+# Mutation testing: the "mutation" job in .github/workflows/python.yml, and mutation-baseline.json.
+[tool.mutmut]
+source_paths = ["src/opentelemetry/instrumentation/firestore/"]
+pytest_add_cli_args_test_selection = ["tests/", "--ignore=tests/integration"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

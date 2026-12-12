@@ -25,6 +25,14 @@ ResponseHook = Callable[[Span, Any, Any], None]
 _DATABASE = re.compile(r"projects/(?P<project>[^/]+)/databases/(?P<database>[^/]+)")
 
 
+def _with_port(host: str | None) -> str | None:
+    """The client keeps its endpoint without the port, but the GAPIC transport
+    (and so every RPC span) adds :443; operation spans follow the transport."""
+    if host is None or host.rsplit("]", 1)[-1].count(":") == 1:
+        return host
+    return f"{host}:443"
+
+
 @dataclass(frozen=True)
 class Target:
     """Where a call goes: the parts of the client settings every span carries."""
@@ -39,7 +47,7 @@ class Target:
         return cls(
             project=getattr(client, "project", None),
             database=getattr(client, "_database", None),
-            host=getattr(client, "_target", None),
+            host=_with_port(getattr(client, "_target", None)),
         )
 
     @classmethod
