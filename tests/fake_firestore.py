@@ -74,6 +74,7 @@ class FakeFirestore:
         self.documents: dict[str, dict[str, Any]] = {}
         self.calls: list[str] = []
         self.fail_next: dict[str, BaseException] = {}
+        self.on_rpc: Callable[[str, bool], None] | None = None
         self.client = firestore.Client(project=PROJECT, credentials=AnonymousCredentials(), database=DATABASE)
         # The unit tests never talk to an emulator, even when one is configured.
         self.client._emulator_host = None
@@ -100,7 +101,10 @@ class FakeFirestore:
 
     def _record(self, rpc: str) -> None:
         self.calls.append(rpc)
-        if rpc in self.fail_next:
+        failed = rpc in self.fail_next
+        if self.on_rpc is not None:
+            self.on_rpc(rpc, failed)
+        if failed:
             raise self.fail_next.pop(rpc)
 
     def _doc(self, name: str) -> document.Document:
