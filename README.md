@@ -24,6 +24,12 @@ Sync (`firestore.Client`) and async (`firestore.AsyncClient`) code are both cove
 - Python 3.10 or later
 - google-cloud-firestore 2.20.0 or later (the oldest release that passes the contract tests)
 
+## Installation
+
+```sh
+pip install firestore-opentelemetry
+```
+
 ## Usage
 
 ```python
