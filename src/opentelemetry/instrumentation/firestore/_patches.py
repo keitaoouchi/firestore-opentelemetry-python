@@ -14,7 +14,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 from opentelemetry.instrumentation.utils import is_instrumentation_enabled, unwrap
 from opentelemetry.trace import Span, SpanKind
@@ -27,14 +27,15 @@ from opentelemetry import trace
 
 from ._recorder import Recorder, Target, record_error
 from ._streams import (
-    IN_LAZY_SPAN,
     EventTracker,
     PendingAsyncStream,
     SpanTracker,
     StreamTracker,
     TrackedStream,
+    in_lazy_operation,
     lazy_span,
     lazy_span_async,
+    register_tracker,
 )
 
 _logger = logging.getLogger(__name__)
@@ -143,7 +144,7 @@ OPERATIONS: tuple[Traced, ...] = (
         in_transaction="Transaction.Get.AggregationQuery",
     ),
     # Transaction.get delegates to get_all or stream, whose spans are then
-    # skipped because they run inside this one (see _streams.IN_LAZY_SPAN).
+    # skipped because they run inside this one (see _streams.in_lazy_operation).
     Traced(f"{_FS}.transaction", "Transaction.get", "", shape="lazy", doc_count=True, by_target=True),
     Traced(f"{_FS}.async_transaction", "AsyncTransaction.get", "", shape="lazy", doc_count=True, by_target=True),
     # Transaction.get_all(refs) is client.get_all(refs, transaction=...).
@@ -207,8 +208,6 @@ def uninstrument() -> None:
 
 
 def _operation_wrapper(recorder: Recorder, op: Traced) -> Callable[..., Any]:
-    if op.shape == "transaction":
-        return _transaction_wrapper(recorder, op)
     if op.shape == "transaction_attempt":
         return _attempt_wrapper()
     if op.shape == "lazy":
@@ -217,29 +216,39 @@ def _operation_wrapper(recorder: Recorder, op: Traced) -> Callable[..., Any]:
         return _bulk_wrapper(recorder, op)
     span_name = _span_namer(op)
 
-    def attributes(name: str, instance: Any) -> dict[str, AttributeValue]:
+    def attributes(name: str, instance: Any, args: tuple[Any, ...]) -> dict[str, AttributeValue]:
+        if op.shape == "transaction":
+            tx = args[0]
+            extra: dict[str, AttributeValue] = {
+                "gcp.firestore.transaction_type": "READ_ONLY" if tx._read_only else "READ_WRITE",
+                "gcp.firestore.attempts_allowed": tx._max_attempts,
+            }
+            return recorder.attributes(name, Target.of_client(tx._client), extra)
         return recorder.attributes(name, Target.of_client(_client_of(instance)), _extra(recorder, instance))
 
-    def run_hooks_and_call(span: Span, wrapped: Any, instance: Any, args: Any, kwargs: Any) -> Any:
-        _call_hook(recorder.request_hook, span, instance, args, kwargs)
-        return wrapped(*args, **kwargs)
+    def finish(span: Span, name: str, instance: Any, result: Any) -> None:
+        if name == "Transaction.Get.Document" and result is not None:
+            span.set_attribute("gcp.firestore.doc_count", 1)
+        _call_hook(recorder.response_hook, span, instance, result)
 
     def sync_wrapper(wrapped: Any, instance: Any, args: Any, kwargs: Any) -> Any:
         name = span_name(args, kwargs)
         if not name or not is_instrumentation_enabled():
             return wrapped(*args, **kwargs)
-        with recorder.operation(name, attributes(name, instance)) as span:
-            result = run_hooks_and_call(span, wrapped, instance, args, kwargs)
-            _call_hook(recorder.response_hook, span, instance, result)
+        with recorder.operation(name, attributes(name, instance, args)) as span:
+            _call_hook(recorder.request_hook, span, instance, args, kwargs)
+            result = wrapped(*args, **kwargs)
+            finish(span, name, instance, result)
             return result
 
     async def async_wrapper(wrapped: Any, instance: Any, args: Any, kwargs: Any) -> Any:
         name = span_name(args, kwargs)
         if not name or not is_instrumentation_enabled():
             return await wrapped(*args, **kwargs)
-        with recorder.operation(name, attributes(name, instance)) as span:
-            result = await run_hooks_and_call(span, wrapped, instance, args, kwargs)
-            _call_hook(recorder.response_hook, span, instance, result)
+        with recorder.operation(name, attributes(name, instance, args)) as span:
+            _call_hook(recorder.request_hook, span, instance, args, kwargs)
+            result = await wrapped(*args, **kwargs)
+            finish(span, name, instance, result)
             return result
 
     return _pick(op, sync_wrapper, async_wrapper)
@@ -254,10 +263,12 @@ def _lazy_wrapper(recorder: Recorder, op: Traced) -> Callable[..., Any]:
         if not name or not is_instrumentation_enabled():
             return results
 
-        receiver = kwargs.get("ref_or_query", args[0]) if op.by_target and args else instance
+        target = kwargs.get("ref_or_query", args[0] if args else None)
+        receiver = target if op.by_target and target is not None else instance
+        should_count = op.doc_count and not _is_aggregation(receiver)
 
         def start() -> Span | None:
-            if context_api.get_value(IN_LAZY_SPAN):
+            if in_lazy_operation():
                 return None  # delegated to by another lazy operation, which already has a span
             attributes = recorder.attributes(name, Target.of_client(_client_of(receiver)), _extra(recorder, receiver))
             span = recorder.start_span(name, SpanKind.INTERNAL, attributes)
@@ -265,7 +276,7 @@ def _lazy_wrapper(recorder: Recorder, op: Traced) -> Callable[..., Any]:
             return span
 
         def finish(span: Span, count: int) -> None:
-            if op.doc_count and span.is_recording():
+            if should_count and span.is_recording():
                 span.set_attribute("gcp.firestore.doc_count", count)
             _call_hook(recorder.response_hook, span, instance, None)
 
@@ -280,52 +291,63 @@ async def _rewrap_awaited(results: Any, start: Callable[[], Span | None], finish
     return _rewrap_lazy(await results, start, finish)
 
 
-def _rewrap_lazy(results: Any, start: Callable[[], Span | None], finish: Callable[[Span, int], None]) -> Any:
-    """Put a span around lazy results, keeping the type Firestore returned.
+@cache
+def _traced_stream_classes() -> tuple[type[Any], type[Any]]:
+    from google.cloud.firestore_v1.async_stream_generator import AsyncStreamGenerator  # noqa: PLC0415
+    from google.cloud.firestore_v1.stream_generator import StreamGenerator  # noqa: PLC0415
 
-    ``StreamGenerator`` and ``AsyncStreamGenerator`` carry explain metrics,
-    so the span goes around the generator inside them and a new wrapper of
-    the same type is returned.
-    """
+    class _TracedStreamGenerator(StreamGenerator[Any]):
+        def __init__(
+            self,
+            inner: StreamGenerator[Any],
+            start: Callable[[], Span | None],
+            finish: Callable[[Span, int], None],
+        ) -> None:
+            super().__init__(lazy_span(start, inner, finish), inner.explain_options)
+
+    _TracedStreamGenerator.__name__ = StreamGenerator.__name__
+    _TracedStreamGenerator.__qualname__ = StreamGenerator.__qualname__
+
+    class _TracedAsyncStreamGenerator(AsyncStreamGenerator[Any]):
+        def __init__(
+            self,
+            inner: AsyncStreamGenerator[Any],
+            start: Callable[[], Span | None],
+            finish: Callable[[Span, int], None],
+        ) -> None:
+            self._inner = inner
+            super().__init__(lazy_span_async(start, inner, finish), inner.explain_options)
+
+        async def get_explain_metrics(self) -> Any:
+            if self.explain_options is not None and self.explain_options.analyze is False:
+                try:
+                    await self.__anext__()
+                except StopAsyncIteration:
+                    pass
+            return await self._inner.get_explain_metrics()
+
+    _TracedAsyncStreamGenerator.__name__ = AsyncStreamGenerator.__name__
+    _TracedAsyncStreamGenerator.__qualname__ = AsyncStreamGenerator.__qualname__
+    return _TracedStreamGenerator, _TracedAsyncStreamGenerator
+
+
+def _rewrap_lazy(results: Any, start: Callable[[], Span | None], finish: Callable[[Span, int], None]) -> Any:
+    """Put a span around lazy results, preserving the public StreamGenerator types."""
     # Imported here, not at the top: this module must import without
     # google-cloud-firestore installed, so the instrumentor can report it missing.
     from google.cloud.firestore_v1.async_stream_generator import AsyncStreamGenerator  # noqa: PLC0415
     from google.cloud.firestore_v1.stream_generator import StreamGenerator  # noqa: PLC0415
 
+    traced_sync, traced_async = _traced_stream_classes()
     if isinstance(results, StreamGenerator):
-        stream = cast("StreamGenerator[Any]", results)
-        return StreamGenerator(lazy_span(start, stream._generator, finish), stream._explain_options)
+        return traced_sync(results, start, finish)
     if isinstance(results, AsyncStreamGenerator):
-        astream = cast("AsyncStreamGenerator[Any]", results)
-        return AsyncStreamGenerator(lazy_span_async(start, astream._generator, finish), astream._explain_options)
+        return traced_async(results, start, finish)
     if inspect.isasyncgen(results):
         return lazy_span_async(start, results, finish)
     if inspect.isgenerator(results):
         return lazy_span(start, results, finish)
     return results
-
-
-def _transaction_wrapper(recorder: Recorder, op: Traced) -> Callable[..., Any]:
-    def attributes(transaction: Any) -> dict[str, AttributeValue]:
-        extra: dict[str, AttributeValue] = {
-            "gcp.firestore.transaction_type": "READ_ONLY" if transaction._read_only else "READ_WRITE",
-            "gcp.firestore.attempts_allowed": transaction._max_attempts,
-        }
-        return recorder.attributes(op.span_name, Target.of_client(transaction._client), extra)
-
-    def sync_wrapper(wrapped: Any, instance: Any, args: Any, kwargs: Any) -> Any:
-        if not is_instrumentation_enabled():
-            return wrapped(*args, **kwargs)
-        with recorder.operation(op.span_name, attributes(args[0])):
-            return wrapped(*args, **kwargs)
-
-    async def async_wrapper(wrapped: Any, instance: Any, args: Any, kwargs: Any) -> Any:
-        if not is_instrumentation_enabled():
-            return await wrapped(*args, **kwargs)
-        with recorder.operation(op.span_name, attributes(args[0])):
-            return await wrapped(*args, **kwargs)
-
-    return _pick(op, sync_wrapper, async_wrapper)
 
 
 def _attempt_wrapper() -> Callable[..., Any]:
@@ -348,7 +370,11 @@ def _span_namer(op: Traced) -> Callable[[tuple[Any, ...], dict[str, Any]], str]:
 
         def by_target(args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
             target = kwargs.get("ref_or_query", args[0] if args else None)
-            return "Transaction.Get.Document" if _is_document(target) else "Transaction.Get.Query"
+            if _is_document(target):
+                return "Transaction.Get.Document"
+            if _is_aggregation(target):
+                return "Transaction.Get.AggregationQuery"
+            return "Transaction.Get.Query"
 
         return by_target
     if not op.in_transaction:
@@ -415,8 +441,11 @@ def _bulk_wrapper(recorder: Recorder, op: Traced) -> Callable[..., Any]:
                     seen.add(sc.span_id)
                     links.append(trace.Link(sc))
             attributes = recorder.attributes(op.span_name, Target.of_client(instance._client))
-            with recorder.operation(op.span_name, attributes, links=links):
-                return wrapped(*args, **kwargs)
+            with recorder.operation(op.span_name, attributes, links=links) as span:
+                _call_hook(recorder.request_hook, span, instance, args, kwargs)
+                result = wrapped(*args, **kwargs)
+                _call_hook(recorder.response_hook, span, instance, result)
+                return result
         finally:
             context_api.detach(token)
 
@@ -456,6 +485,10 @@ def _is_document(instance: Any) -> bool:
     return type(instance).__name__ in ("DocumentReference", "AsyncDocumentReference")
 
 
+def _is_aggregation(instance: Any) -> bool:
+    return any(cls.__name__ == "BaseAggregationQuery" for cls in type(instance).__mro__)
+
+
 # --- RPC spans ---------------------------------------------------------------
 
 
@@ -475,13 +508,14 @@ def _rpc_wrapper(recorder: Recorder, rpc: Rpc) -> Callable[..., Any]:
         if not is_instrumentation_enabled():
             return wrapped(*args, **kwargs)
         t, span = tracker(instance, args, kwargs)
+        register_tracker(t)
         # The call itself starts the RPC; make the span current for it so
         # gRPC-level instrumentation nests underneath.
         token = context_api.attach(trace.set_span_in_context(span))
         try:
             result = wrapped(*args, **kwargs)
-        except Exception as exc:
-            t.end(exc)
+        except BaseException as exc:
+            t.end(exc, aborted=not isinstance(exc, Exception))
             raise
         finally:
             context_api.detach(token)
@@ -493,7 +527,10 @@ def _rpc_wrapper(recorder: Recorder, rpc: Rpc) -> Callable[..., Any]:
         if not is_instrumentation_enabled():
             return wrapped(*args, **kwargs)
         if recorder.rpc_spans == "event":
-            return _unary_as_events(rpc, lambda: wrapped(*args, **kwargs))
+            span = _start_unary_event(rpc)
+            result = wrapped(*args, **kwargs)
+            _end_unary_event(span, rpc)
+            return result
         with recorder.tracer.start_as_current_span(
             rpc.span_name,
             kind=SpanKind.CLIENT,
@@ -511,10 +548,9 @@ def _rpc_wrapper(recorder: Recorder, rpc: Rpc) -> Callable[..., Any]:
         if not is_instrumentation_enabled():
             return await wrapped(*args, **kwargs)
         if recorder.rpc_spans == "event":
-            span = trace.get_current_span()
-            span.add_event(f"Firestore.{rpc.span_name}: Start")
+            span = _start_unary_event(rpc)
             result = await wrapped(*args, **kwargs)
-            span.add_event(f"Firestore.{rpc.span_name}: Completed")
+            _end_unary_event(span, rpc)
             return result
         with recorder.tracer.start_as_current_span(
             rpc.span_name,
@@ -540,12 +576,14 @@ def _rpc_wrapper(recorder: Recorder, rpc: Rpc) -> Callable[..., Any]:
     return dispatch
 
 
-def _unary_as_events(rpc: Rpc, call: Callable[[], Any]) -> Any:
+def _start_unary_event(rpc: Rpc) -> Span:
     span = trace.get_current_span()
     span.add_event(f"Firestore.{rpc.span_name}: Start")
-    result = call()
+    return span
+
+
+def _end_unary_event(span: Span, rpc: Rpc) -> None:
     span.add_event(f"Firestore.{rpc.span_name}: Completed")
-    return result
 
 
 # --- helpers -----------------------------------------------------------------

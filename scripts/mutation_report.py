@@ -52,7 +52,7 @@ def main() -> int:
 
     found = results()
     statuses = Counter(found.values())
-    survivors = sorted(m for m, s in found.items() if s == "survived")
+    survivors = sorted(m for m, s in found.items() if s != "killed")
     baseline = json.loads(BASELINE.read_text())["survived"]
 
     lines = [

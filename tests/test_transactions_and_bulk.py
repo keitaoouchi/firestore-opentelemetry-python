@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from google.cloud import firestore
 
 from opentelemetry.instrumentation import firestore as fs
+from opentelemetry.instrumentation.firestore._patches import OPERATIONS, _is_aggregation, _span_namer
 
 from .test_usage import InstrumentedTestCase
 
@@ -47,10 +50,57 @@ class TestTransactionReads(InstrumentedTestCase):
             ],
         )
         self.assertEqual(self.span("Transaction.Get.Documents").attributes["gcp.firestore.doc_count"], 2)
+        self.assertEqual(self.span("Transaction.Get.Document").attributes["gcp.firestore.doc_count"], 1)
         self.assertEqual(self.span("Transaction.Get.Query").attributes["db.collection.name"], "users")
         names = {s.name for s in self.get_finished_spans()}
         self.assertNotIn("DocumentReference.Get", names)
         self.assertNotIn("Query.Get", names)
+
+    def test_transaction_get_keyword_ref_and_aggregation_target(self) -> None:
+        def body(tx):
+            list(tx.get(ref_or_query=self.users.document("alice")))
+
+        self.run_in_transaction(body)
+
+        get_doc = self.span("Transaction.Get.Document")
+        self.assertEqual(get_doc.attributes["db.collection.name"], "users")
+        self.assertEqual(get_doc.attributes["gcp.firestore.doc_count"], 1)
+
+        tx_op = next(op for op in OPERATIONS if op.method == "Transaction.get")
+        namer = _span_namer(tx_op)
+        agg = self.users.count()
+        self.assertTrue(_is_aggregation(agg))
+        self.assertEqual(namer((agg,), {}), "Transaction.Get.AggregationQuery")
+
+    def test_async_transaction_reads_and_read_only_attributes(self) -> None:
+        async def run_test() -> None:
+            async_users = self.fake.async_client.collection("users")
+
+            @firestore.async_transactional
+            async def body(tx):
+                await async_users.document("alice").get(transaction=tx)
+                _ = [d async for d in await tx.get(ref_or_query=async_users.limit(10))]
+                _ = [
+                    d
+                    async for d in self.fake.async_client.get_all(
+                        [async_users.document("alice"), async_users.document("bob")],
+                        transaction=tx,
+                    )
+                ]
+                await async_users.count().get(transaction=tx)
+
+            await body(self.fake.async_client.transaction(max_attempts=3, read_only=True))
+
+        asyncio.run(run_test())
+
+        run_span = self.span("Transaction.Run")
+        self.assertEqual(run_span.attributes["gcp.firestore.transaction_type"], "READ_ONLY")
+        self.assertEqual(run_span.attributes["gcp.firestore.attempts_allowed"], 3)
+        get_doc = self.span("Transaction.Get.Document")
+        self.assertEqual(get_doc.attributes["gcp.firestore.doc_count"], 1)
+        self.assertEqual(self.span("Transaction.Get.Query").attributes["db.collection.name"], "users")
+        self.assertEqual(self.span("Transaction.Get.Documents").attributes["gcp.firestore.doc_count"], 2)
+        self.assertEqual(self.span("Transaction.Get.AggregationQuery").parent.span_id, run_span.context.span_id)
 
     def test_get_all_outside_a_transaction_has_only_its_rpc_span(self) -> None:
         list(self.db.get_all([self.users.document("alice")]))
