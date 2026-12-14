@@ -13,14 +13,10 @@ from collections.abc import AsyncGenerator, Generator
 import pytest
 from google.cloud.firestore_v1 import async_stream_generator, stream_generator
 from google.cloud.firestore_v1.async_query import AsyncCollectionGroup
-from google.cloud.firestore_v1.async_transaction import _AsyncTransactional
 from google.cloud.firestore_v1.base_client import BaseClient
-from google.cloud.firestore_v1.base_transaction import BaseTransaction
-from google.cloud.firestore_v1.bulk_writer import BulkWriter
 from google.cloud.firestore_v1.query import CollectionGroup
 from google.cloud.firestore_v1.services.firestore.async_client import FirestoreAsyncClient
 from google.cloud.firestore_v1.services.firestore.client import FirestoreClient
-from google.cloud.firestore_v1.transaction import _Transactional
 
 from opentelemetry.instrumentation.firestore._patches import OPERATIONS, RPCS, available
 
@@ -86,14 +82,6 @@ def test_client_settings_used_for_attributes():
     assert "self._database = database" in inspect.getsource(BaseClient.__init__)
 
 
-def test_transaction_state_used_for_attributes_and_retries():
-    source = inspect.getsource(BaseTransaction.__init__)
-    assert "_max_attempts" in source and "_read_only" in source
-    for cls in (_Transactional, _AsyncTransactional):
-        assert "self._pre_commit(" in inspect.getsource(cls.__call__)
-        assert "self.retry_id" in inspect.getsource(cls._pre_commit)
-
-
 @pytest.mark.parametrize("op", [op for op in OPERATIONS if op.in_transaction], ids=lambda op: op.method)
 def test_transaction_argument_is_still_called_transaction(op):
     owner = getattr(importlib.import_module(op.module), op.owner)
@@ -105,9 +93,3 @@ def test_transaction_get_takes_ref_or_query(op):
     owner = getattr(importlib.import_module(op.module), op.owner)
     parameters = list(inspect.signature(inspect.getattr_static(owner, op.attribute)).parameters)
     assert parameters[1] == "ref_or_query"
-
-
-def test_bulk_writer_hands_batches_and_operations_to_send_batch():
-    parameters = list(inspect.signature(inspect.unwrap(BulkWriter._send_batch)).parameters)
-    assert parameters[1:3] == ["batch", "operations"]
-    assert "batch.commit()" in inspect.getsource(BulkWriter._send)

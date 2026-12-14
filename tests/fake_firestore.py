@@ -10,6 +10,7 @@ the wire.
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
@@ -105,6 +106,7 @@ class FakeFirestore:
         self.fail_next: dict[str, BaseException] = {}
         self.rpc_observers: list[Callable[[str], None]] = []
         self.on_rpc: Callable[[str, bool], None] | None = None
+        self._lock = threading.Lock()
 
         handlers: dict[str, Callable[[Any], Any]] = {
             "batch_get_documents": self._batch_get_documents,
@@ -140,14 +142,17 @@ class FakeFirestore:
         return f"projects/{PROJECT}/databases/{DATABASE}/documents/{path}"
 
     def _record(self, rpc: str) -> None:
-        self.calls.append(rpc)
-        for observer in self.rpc_observers:
+        with self._lock:
+            self.calls.append(rpc)
+            observers = list(self.rpc_observers)
+            error = self.fail_next.pop(rpc, None)
+            on_rpc = self.on_rpc
+        for observer in observers:
             observer(rpc)
-        failed = rpc in self.fail_next
-        if self.on_rpc is not None:
-            self.on_rpc(rpc, failed)
-        if failed:
-            raise self.fail_next.pop(rpc)
+        if on_rpc is not None:
+            on_rpc(rpc, error is not None)
+        if error is not None:
+            raise error
 
     def _doc(self, name: str) -> document.Document:
         ts = _now()

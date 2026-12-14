@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Generator, Mapping, Sequence
+import threading
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Literal, cast
+from typing import Any, cast
 
-from opentelemetry.trace import Link, Span, SpanKind, Status, StatusCode, Tracer
+from opentelemetry.trace import Span, SpanKind, Status, StatusCode, Tracer
 from opentelemetry.util.types import AttributeValue
 
 from opentelemetry import context as context_api
@@ -20,12 +21,8 @@ from ._attributes import get_attributes
 # azure.cosmosdb.
 DB_SYSTEM_NAME = "gcp.firestore"
 
-RpcSpans = Literal["span", "event"]
-RequestHook = Callable[[Span, Any, tuple[Any, ...], Mapping[str, Any]], None]
-ResponseHook = Callable[[Span, Any, Any], None]
-
 _DATABASE = re.compile(r"projects/(?P<project>[^/]+)/databases/(?P<database>[^/]+)")
-_SCHEME = re.compile(r"^https?://", re.IGNORECASE)
+_SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:///*")
 
 # Stored on the active OpenTelemetry Context for the enclosing operation so
 # nested lazy reads deduplicate and child streaming RPCs close deterministically
@@ -40,33 +37,47 @@ class OperationState:
         self.lazy = lazy
         self.ended = False
         self._children: list[Any] = []
+        self._lock = threading.Lock()
 
     def register(self, child: Any) -> None:
-        if not self.ended and child not in self._children:
+        with self._lock:
+            if self.ended or child in self._children:
+                return
             self._children.append(child)
-            child.set_owner(self)
+        child.set_owner(self)
 
     def unregister(self, child: Any) -> None:
-        try:
-            self._children.remove(child)
-        except ValueError:
-            pass
+        with self._lock:
+            try:
+                self._children.remove(child)
+            except ValueError:
+                pass
 
     def end_children(self, *, aborted: bool = False) -> None:
-        self.ended = True
-        while self._children:
-            self._children.pop().end(aborted=aborted)
+        while True:
+            with self._lock:
+                self.ended = True
+                if not self._children:
+                    return
+                child = self._children.pop()
+            child.end(aborted=aborted)
 
 
 def _with_port(host: str | None) -> str | None:
     """Normalize client endpoints to match the GAPIC transport host:port format."""
     if not host:
         return None
-    cleaned = _SCHEME.sub("", host).split("/", 1)[0]
+    if host.lower().startswith("unix:"):
+        return host
+    cleaned = re.split(r"[/?#]", _SCHEME.sub("", host), maxsplit=1)[0]
+    if not cleaned:
+        return None
+    if "@" in cleaned:
+        cleaned = cleaned.rsplit("@", 1)[-1]
     if not cleaned:
         return None
     if cleaned.startswith("["):
-        return cleaned if cleaned.rsplit("]", 1)[-1].startswith(":") else f"{cleaned}:443"
+        return cleaned if re.fullmatch(r"\[[^\]]+\]:\d+", cleaned) else f"{cleaned}:443"
     if cleaned.count(":") > 1:
         return f"[{cleaned}]:443"
     if ":" in cleaned:
@@ -122,18 +133,12 @@ class Recorder:
         self,
         tracer: Tracer,
         *,
-        rpc_spans: RpcSpans = "span",
         peer_service: str | None = None,
         record_document_paths: bool = False,
-        request_hook: RequestHook | None = None,
-        response_hook: ResponseHook | None = None,
     ) -> None:
         self.tracer = tracer
-        self.rpc_spans = rpc_spans
         self.peer_service = peer_service
         self.record_document_paths = record_document_paths
-        self.request_hook = request_hook
-        self.response_hook = response_hook
 
     def attributes(
         self,
@@ -170,9 +175,7 @@ class Recorder:
         return self.tracer.start_span(name, kind=kind, attributes=attributes)
 
     @contextmanager
-    def operation(
-        self, name: str, attributes: Mapping[str, AttributeValue], links: Sequence[Link] = ()
-    ) -> Generator[Span, None, None]:
+    def operation(self, name: str, attributes: Mapping[str, AttributeValue]) -> Generator[Span, None, None]:
         state = OperationState(lazy=False)
         token = context_api.attach(context_api.set_value(OPERATION_STATE, state))
         try:
@@ -180,7 +183,6 @@ class Recorder:
                 name,
                 kind=SpanKind.INTERNAL,
                 attributes=attributes,
-                links=links,
                 record_exception=False,
                 set_status_on_exception=False,
             ) as span:

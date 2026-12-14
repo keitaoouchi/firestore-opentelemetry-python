@@ -95,9 +95,12 @@ class TestEveryRpc(InstrumentedTestCase):
                     self.assertEqual(span.attributes["db.operation.name"], name)
                     for key, value in DATABASE_ATTRIBUTES.items():
                         self.assertEqual(span.attributes[key], value, key)
-                    self.assertIsNotNone(span.parent, f"{name} has no parent")
-                    (parent,) = [s for s in self.get_finished_spans() if s.context.span_id == span.parent.span_id]
-                    self.assertEqual(parent.kind, SpanKind.INTERNAL)
+                    if name == "BatchWrite":
+                        self.assertIsNone(span.parent)
+                    else:
+                        self.assertIsNotNone(span.parent, f"{name} has no parent")
+                        (parent,) = [s for s in self.get_finished_spans() if s.context.span_id == span.parent.span_id]
+                        self.assertEqual(parent.kind, SpanKind.INTERNAL)
                     self.assertEqual(span.status.status_code, StatusCode.UNSET)
                     self.assertEqual(list(span.events), [])
 
@@ -200,6 +203,11 @@ class TestHost(unittest.TestCase):
         self.assertEqual(self.target("localhost:8080").host, "localhost:8080")
         self.assertEqual(self.target("http://localhost:8080").host, "localhost:8080")
         self.assertEqual(self.target("https://firestore.googleapis.com:443").host, "firestore.googleapis.com:443")
+        self.assertEqual(self.target("dns:///firestore.googleapis.com:443").host, "firestore.googleapis.com:443")
+        self.assertEqual(
+            self.target("https://user:secret@firestore.example.com/v1?x=1").host, "firestore.example.com:443"
+        )
+        self.assertEqual(self.target("unix:///tmp/firestore.sock").host, "unix:///tmp/firestore.sock")
         self.assertEqual(self.target("[::1]:8080").host, "[::1]:8080")
 
     def test_no_host_stays_none(self) -> None:

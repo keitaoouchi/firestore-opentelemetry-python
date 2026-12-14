@@ -16,8 +16,8 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import threading
 import types
-import weakref
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Generator, Iterator
 from typing import Any, Generic, TypeVar
 
@@ -33,7 +33,14 @@ _logger = logging.getLogger(__name__)
 T = TypeVar("T")
 R = TypeVar("R")
 
-StartSpan = Callable[[], "Span | None"]
+
+class _RpcOnly:
+    """Sentinel returned by StartSpan to track child RPC streams without an operation span."""
+
+
+RPC_ONLY = _RpcOnly()
+
+StartSpan = Callable[[], "Span | _RpcOnly | None"]
 FinishSpan = Callable[[Span, int], None]
 
 
@@ -50,15 +57,9 @@ def register_tracker(tracker: StreamTracker) -> None:
         state.register(tracker)
 
 
-def _step_context(span: Span, state: OperationState) -> context_api.Context:
-    return context_api.set_value(OPERATION_STATE, state, trace.set_span_in_context(span))
-
-
-def _rpc_context(tracker: StreamTracker) -> context_api.Context:
-    current = context_api.get_current()
-    if isinstance(tracker, SpanTracker):
-        return trace.set_span_in_context(tracker.span, current)
-    return current
+def _step_context(span: Span | None, state: OperationState) -> context_api.Context:
+    base = trace.set_span_in_context(span) if span is not None else None
+    return context_api.set_value(OPERATION_STATE, state, base)
 
 
 @types.coroutine
@@ -74,7 +75,14 @@ def _drive_in_context(
         return make_awaitable().__await__()
 
     it: Any = py_ctx.run(begin)
-    step: Any = it.send
+    send = getattr(it, "send", None)
+
+    def advance(value: Any) -> Any:
+        if callable(send):
+            return send(value)
+        return next(it)
+
+    step: Any = advance
     arg: Any = None
     while True:
         try:
@@ -95,7 +103,7 @@ def _drive_in_context(
             else:
                 raise
         else:
-            step = it.send
+            step = advance
 
 
 async def _await_in_context(
@@ -105,39 +113,58 @@ async def _await_in_context(
     return await _drive_in_context(otel_context, make_awaitable)
 
 
-class _LazyRun:
-    """Detached span/child state for one lazy traversal (safe for GC finalization)."""
+def _raise_thrown(args: tuple[Any, ...]) -> None:
+    """Reproduce Python's generator.throw / athrow argument normalization when closed."""
+    if not args:
+        raise TypeError("athrow expected at least 1 argument, got 0")
+    typ = args[0]
+    val = args[1] if len(args) > 1 else None
+    tb = args[2] if len(args) > 2 else None
+    if isinstance(typ, BaseException):
+        exc = typ
+    elif isinstance(typ, type) and issubclass(typ, BaseException):
+        if val is None:
+            exc = typ()
+        elif isinstance(val, BaseException):
+            exc = val
+        else:
+            exc = typ(val)
+    else:
+        raise TypeError("exceptions must be classes or instances deriving from BaseException")
+    if tb is not None:
+        raise exc.with_traceback(tb)
+    raise exc
 
-    def __init__(self, span: Span, finish: FinishSpan) -> None:
+
+class _LazyRun:
+    """Span and child-stream state for one lazy traversal."""
+
+    def __init__(self, span: Span | None, finish: FinishSpan) -> None:
         self.span = span
         self.finish = finish
-        self.state = OperationState(lazy=True)
+        self.state = OperationState(lazy=span is not None)
         self.count = 0
         self.ended = False
-        self.finalizer: weakref.finalize[Any, Any] | None = None
+        self._lock = threading.Lock()
 
     def context(self) -> context_api.Context:
         return _step_context(self.span, self.state)
 
     def end(self, *, exc: BaseException | None = None, aborted: bool = False) -> None:
-        if self.ended:
-            return
-        self.ended = True
-        if self.finalizer is not None:
-            self.finalizer.detach()
-            self.finalizer = None
+        with self._lock:
+            if self.ended:
+                return
+            self.ended = True
         try:
             self.state.end_children(aborted=aborted or exc is not None)
         finally:
-            try:
-                if isinstance(exc, Exception):
-                    record_error(self.span, exc)
-                self.finish(self.span, self.count)
-            finally:
-                self.span.end()
-
-    def abort(self) -> None:
-        self.end(aborted=True)
+            if self.span is not None:
+                try:
+                    if isinstance(exc, Exception):
+                        record_error(self.span, exc)
+                    self.finish(self.span, self.count)
+                finally:
+                    self.span.end()
 
 
 def lazy_span(start: StartSpan, inner: Generator[T, Any, Any], finish: FinishSpan) -> Generator[T, Any, Any]:
@@ -148,10 +175,10 @@ def lazy_span(start: StartSpan, inner: Generator[T, Any, Any], finish: FinishSpa
     ``inner`` is exhausted, raises, or the generator is closed. The return
     value of ``inner`` (Firestore uses it for explain metrics) is passed on.
     """
-    span = start()
-    if span is None:
+    started = start()
+    if started is None:
         return (yield from inner)
-    run = _LazyRun(span, finish)
+    run = _LazyRun(None if isinstance(started, _RpcOnly) else started, finish)
     caught_exc: BaseException | None = None
     exhausted = False
     try:
@@ -191,17 +218,18 @@ def lazy_span(start: StartSpan, inner: Generator[T, Any, Any], finish: FinishSpa
         token = context_api.attach(run.context())
         try:
             _close(inner)
-        except BaseException as close_exc:
+        except Exception as close_exc:
             if caught_exc is None:
                 caught_exc = close_exc
                 raise
+            _logger.debug("Ignored secondary error while closing sync stream", exc_info=True)
         finally:
             context_api.detach(token)
             run.end(exc=caught_exc, aborted=not exhausted)
 
 
 class _AsyncLazyGenerator(AsyncGenerator[T, Any]):
-    """AsyncGenerator wrapper managing an async lazy span without held tokens or owner refs in its finalizer."""
+    """AsyncGenerator wrapper managing an async lazy span without holding tokens across yields."""
 
     def __init__(self, start: StartSpan, inner: AsyncIterator[T], finish: FinishSpan) -> None:
         self._start = start
@@ -233,13 +261,16 @@ class _AsyncLazyGenerator(AsyncGenerator[T, Any]):
 
     async def athrow(self, *args: Any) -> T:
         if self._done:
-            if len(args) == 1 and isinstance(args[0], BaseException):
-                raise args[0]
-            raise StopAsyncIteration
-        run = self._get_run()
-        if run is None:
+            _raise_thrown(args)
+        if self._run is None and not self._passthrough:
+            self._done = True
+            athrow = _callable(self._inner, "athrow")
+            if athrow is not None:
+                return await athrow(*args)
+            _raise_thrown(args)
+        if self._passthrough or self._run is None:
             return await self._inner.athrow(*args)
-        return await self._drive_step(run, lambda: self._inner.athrow(*args))
+        return await self._drive_step(self._run, lambda: self._inner.athrow(*args))
 
     async def aclose(self) -> None:
         if self._done:
@@ -251,22 +282,25 @@ class _AsyncLazyGenerator(AsyncGenerator[T, Any]):
             if aclose is not None:
                 await aclose()
             return
+        close_exc: BaseException | None = None
         try:
             await self._close_inner(run)
+        except Exception as exc:
+            close_exc = exc
+            raise
         finally:
-            run.end(aborted=not self._exhausted)
+            run.end(exc=close_exc, aborted=not self._exhausted)
 
     def _get_run(self) -> _LazyRun | None:
         if self._passthrough:
             return None
         if self._run is not None:
             return self._run
-        span = self._start()
-        if span is None:
+        started = self._start()
+        if started is None:
             self._passthrough = True
             return None
-        run = _LazyRun(span, self._finish)
-        run.finalizer = weakref.finalize(self, run.abort)
+        run = _LazyRun(None if isinstance(started, _RpcOnly) else started, self._finish)
         self._run = run
         return run
 
@@ -280,14 +314,16 @@ class _AsyncLazyGenerator(AsyncGenerator[T, Any]):
             run.end(aborted=False)
             raise
         except GeneratorExit:
+            # Never await inside GeneratorExit: Python raises RuntimeError on suspension.
             self._done = True
-            await self._safe_close_inner(run)
             run.end(aborted=True)
             raise
         except BaseException as exc:
             self._done = True
-            await self._safe_close_inner(run)
-            run.end(exc=exc, aborted=True)
+            try:
+                await self._safe_close_inner(run)
+            finally:
+                run.end(exc=exc, aborted=True)
             raise
         run.count += 1
         return item
@@ -300,7 +336,7 @@ class _AsyncLazyGenerator(AsyncGenerator[T, Any]):
     async def _safe_close_inner(self, run: _LazyRun) -> None:
         try:
             await self._close_inner(run)
-        except BaseException:
+        except Exception:
             _logger.debug("Ignored secondary error while closing async stream", exc_info=True)
 
 
@@ -310,65 +346,35 @@ def lazy_span_async(start: StartSpan, inner: AsyncIterator[T], finish: FinishSpa
 
 
 class StreamTracker:
-    """Observes one streaming RPC; ``SpanTracker`` and ``EventTracker`` decide what to record."""
+    """Observes one streaming RPC span from call until stream end."""
 
-    def __init__(self) -> None:
+    def __init__(self, span: Span) -> None:
+        self.span = span
         self.count = 0
         self._ended = False
         self._owner: OperationState | None = None
+        self._lock = threading.Lock()
 
     def set_owner(self, owner: OperationState) -> None:
-        self._owner = owner
+        with self._lock:
+            self._owner = owner
 
     def item(self) -> None:
         self.count += 1
 
     def end(self, exc: BaseException | None = None, *, aborted: bool = False) -> None:
-        if not self._ended:
+        with self._lock:
+            if self._ended:
+                return
             self._ended = True
-            if self._owner is not None:
-                self._owner.unregister(self)
-                self._owner = None
-            self._finish(exc, aborted=aborted)
-
-    def _finish(self, exc: BaseException | None, *, aborted: bool = False) -> None:
-        raise NotImplementedError
-
-
-class SpanTracker(StreamTracker):
-    """The RPC has its own span, from the call until the stream ends."""
-
-    def __init__(self, span: Span) -> None:
-        super().__init__()
-        self.span = span
-
-    def _finish(self, exc: BaseException | None, *, aborted: bool = False) -> None:
+            owner = self._owner
+            self._owner = None
+        if owner is not None:
+            owner.unregister(self)
         if isinstance(exc, Exception):
             record_error(self.span, exc)
         self.span.set_attribute("gcp.firestore.response_count", self.count)
         self.span.end()
-
-
-class EventTracker(StreamTracker):
-    """The RPC is recorded as events on the operation span, like the Node.js client."""
-
-    def __init__(self, span: Span, rpc: str) -> None:
-        super().__init__()
-        self.span = span
-        self.rpc = rpc
-        span.add_event(f"Firestore.{rpc}: Start")
-
-    def item(self) -> None:
-        super().item()
-        if self.count == 1:
-            self.span.add_event(f"Firestore.{self.rpc}: First response received")
-
-    def _finish(self, exc: BaseException | None, *, aborted: bool = False) -> None:
-        if exc is None and not aborted:
-            self.span.add_event(
-                f"Firestore.{self.rpc}: Completed",
-                {"gcp.firestore.response_count": self.count},
-            )
 
 
 class TrackedStream(Generic[T]):
@@ -377,7 +383,6 @@ class TrackedStream(Generic[T]):
     def __init__(self, inner: Iterator[T], tracker: StreamTracker) -> None:
         self._inner = inner
         self._tracker = tracker
-        self._finalizer = weakref.finalize(self, tracker.end, aborted=True)
 
     def __iter__(self) -> TrackedStream[T]:
         return self
@@ -386,15 +391,12 @@ class TrackedStream(Generic[T]):
         try:
             item = next(self._inner)
         except StopIteration:
-            self._finalizer.detach()
             self._tracker.end()
             raise
         except Exception as exc:
-            self._finalizer.detach()
             self._tracker.end(exc)
             raise
         except BaseException:
-            self._finalizer.detach()
             self._tracker.end(aborted=True)
             raise
         self._tracker.item()
@@ -404,7 +406,13 @@ class TrackedStream(Generic[T]):
         try:
             _close(self._inner)
         finally:
-            self._finalizer.detach()
+            self._tracker.end(aborted=True)
+
+    def cancel(self) -> Any:
+        cancel_fn = _callable(self._inner, "cancel")
+        try:
+            return cancel_fn() if cancel_fn is not None else None
+        finally:
             self._tracker.end(aborted=True)
 
     def __getattr__(self, name: str) -> Any:
@@ -422,8 +430,9 @@ class TrackedAsyncStream(Generic[T]):
         self._inner = inner
         self._iterator: AsyncIterator[T] | None = None
         self._tracker = tracker
-        self._rpc_ctx = _rpc_context(tracker)
-        self._finalizer = weakref.finalize(self, tracker.end, aborted=True)
+
+    def _rpc_context(self) -> context_api.Context:
+        return trace.set_span_in_context(self._tracker.span)
 
     def __aiter__(self) -> TrackedAsyncStream[T]:
         return self
@@ -435,17 +444,14 @@ class TrackedAsyncStream(Generic[T]):
             return self._iterator.__anext__()
 
         try:
-            item = await _await_in_context(self._rpc_ctx, pull)
+            item = await _await_in_context(self._rpc_context(), pull)
         except StopAsyncIteration:
-            self._finalizer.detach()
             self._tracker.end()
             raise
         except Exception as exc:
-            self._finalizer.detach()
             self._tracker.end(exc)
             raise
         except BaseException:
-            self._finalizer.detach()
             self._tracker.end(aborted=True)
             raise
         self._tracker.item()
@@ -456,44 +462,19 @@ class TrackedAsyncStream(Generic[T]):
         aclose = _callable(target, "aclose")
         try:
             if aclose is not None:
-                await _await_in_context(self._rpc_ctx, aclose)
+                await _await_in_context(self._rpc_context(), aclose)
         finally:
-            self._finalizer.detach()
+            self._tracker.end(aborted=True)
+
+    def cancel(self) -> Any:
+        cancel_fn = _callable(self._inner, "cancel")
+        try:
+            return cancel_fn() if cancel_fn is not None else None
+        finally:
             self._tracker.end(aborted=True)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
-
-
-class PendingAsyncStream(Generic[T]):
-    """What an async streaming RPC returns before it is awaited.
-
-    Awaiting it yields a :class:`TrackedAsyncStream`. Never awaiting it still
-    ends the tracker when it is garbage collected.
-    """
-
-    def __init__(self, awaitable: Awaitable[AsyncIterable[T]], tracker: StreamTracker) -> None:
-        self._awaitable = awaitable
-        self._tracker = tracker
-        self._rpc_ctx = _rpc_context(tracker)
-        self._finalizer = weakref.finalize(self, tracker.end, aborted=True)
-
-    def __await__(self) -> Generator[Any, None, TrackedAsyncStream[T]]:
-        return self._resolve().__await__()
-
-    async def _resolve(self) -> TrackedAsyncStream[T]:
-        try:
-            stream = await _await_in_context(self._rpc_ctx, lambda: self._awaitable)
-        except Exception as exc:
-            self._finalizer.detach()
-            self._tracker.end(exc)
-            raise
-        except BaseException:
-            self._finalizer.detach()
-            self._tracker.end(aborted=True)
-            raise
-        self._finalizer.detach()
-        return TrackedAsyncStream(stream, self._tracker)
 
 
 def _callable(target: Any, name: str) -> Any:

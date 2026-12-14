@@ -25,7 +25,9 @@ BASELINE = Path(__file__).resolve().parent.parent / "mutation-baseline.json"
 
 def results() -> dict[str, str]:
     """Mutant name -> status ("killed", "survived", "no tests", ...)."""
-    out = subprocess.run(["mutmut", "results", "--all", "true"], capture_output=True, text=True, check=True).stdout
+    mutmut = Path(sys.executable).with_name("mutmut")
+    cmd = [str(mutmut)] if mutmut.is_file() else [sys.executable, "-m", "mutmut"]
+    out = subprocess.run([*cmd, "results", "--all", "true"], capture_output=True, text=True, check=True).stdout
     found = {}
     for line in out.splitlines():
         name, sep, status = line.strip().rpartition(": ")

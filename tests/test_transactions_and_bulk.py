@@ -6,7 +6,6 @@ import asyncio
 
 from google.cloud import firestore
 
-from opentelemetry.instrumentation import firestore as fs
 from opentelemetry.instrumentation.firestore._patches import OPERATIONS, _is_aggregation, _span_namer
 
 from .test_usage import InstrumentedTestCase
@@ -94,8 +93,6 @@ class TestTransactionReads(InstrumentedTestCase):
         asyncio.run(run_test())
 
         run_span = self.span("Transaction.Run")
-        self.assertEqual(run_span.attributes["gcp.firestore.transaction_type"], "READ_ONLY")
-        self.assertEqual(run_span.attributes["gcp.firestore.attempts_allowed"], 3)
         get_doc = self.span("Transaction.Get.Document")
         self.assertEqual(get_doc.attributes["gcp.firestore.doc_count"], 1)
         self.assertEqual(self.span("Transaction.Get.Query").attributes["db.collection.name"], "users")
@@ -107,37 +104,54 @@ class TestTransactionReads(InstrumentedTestCase):
 
         self.assertEqual([s.name for s in self.get_finished_spans()], ["BatchGetDocuments"])
 
+    def test_get_all_outside_a_transaction_ends_rpc_span_on_explicit_close(self) -> None:
+        tracer = self.tracer_provider.get_tracer(__name__)
+        with tracer.start_as_current_span("sync-req") as app:
+            gen = self.db.get_all([self.users.document("alice"), self.users.document("bob")])
+            first = next(gen)
+            self.assertEqual(first.id, "alice")
+            gen.close()
+
+        rpc = self.span("BatchGetDocuments")
+        self.assertEqual([s.name for s in self.get_finished_spans()], ["BatchGetDocuments", "sync-req"])
+        self.assertEqual(rpc.parent.span_id, app.get_span_context().span_id)
+        self.assertEqual(rpc.attributes["gcp.firestore.response_count"], 1)
+
+        self.memory_exporter.clear()
+
+        async def run_async() -> int:
+            async_users = self.fake.async_client.collection("users")
+            with tracer.start_as_current_span("async-req") as async_app:
+                agen = self.fake.async_client.get_all([async_users.document("alice"), async_users.document("bob")])
+                first_async = await agen.__anext__()
+                self.assertEqual(first_async.id, "alice")
+                await agen.aclose()
+                return async_app.get_span_context().span_id
+
+        parent_id = asyncio.run(run_async())
+        async_rpc = self.span("BatchGetDocuments")
+        self.assertEqual([s.name for s in self.get_finished_spans()], ["BatchGetDocuments", "async-req"])
+        self.assertEqual(async_rpc.parent.span_id, parent_id)
+        self.assertEqual(async_rpc.attributes["gcp.firestore.response_count"], 1)
+
 
 class TestBulkWriter(InstrumentedTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.tracer = self.tracer_provider.get_tracer(__name__)
 
-    def test_batches_are_parented_to_the_code_that_enqueued_them(self) -> None:
-        with self.tracer.start_as_current_span("import") as parent, fs.use_attributes({"app.job": "import"}):
+    def test_bulk_writer_emits_batch_write_rpc_spans_only(self) -> None:
+        with self.tracer.start_as_current_span("import"):
             writer = self.db.bulk_writer()
             for i in range(3):
                 writer.set(self.db.document(f"items/i{i}"), {"i": i})
             writer.close()
 
-        commit, rpc = self.span("BulkWriter.Commit"), self.span("BatchWrite")
-        self.assertEqual(commit.parent.span_id, parent.get_span_context().span_id)
-        self.assertEqual(rpc.parent.span_id, commit.context.span_id)
-        self.assertEqual(commit.attributes["app.job"], "import")
-        self.assertEqual(commit.attributes["gcp.firestore.settings.project_id"], "demo-project")
-        self.assertEqual(commit.links, ())
-
-    def test_writes_from_other_spans_in_the_same_batch_become_links(self) -> None:
-        writer = self.db.bulk_writer()
-        with self.tracer.start_as_current_span("first") as first:
-            writer.set(self.db.document("items/a"), {"x": 1})
-        with self.tracer.start_as_current_span("second") as second:
-            writer.set(self.db.document("items/b"), {"x": 2})
-        writer.close()
-
-        commit = self.span("BulkWriter.Commit")
-        self.assertEqual(commit.parent.span_id, first.get_span_context().span_id)
-        self.assertEqual([link.context.span_id for link in commit.links], [second.get_span_context().span_id])
+        names = [s.name for s in self.get_finished_spans()]
+        self.assertNotIn("BulkWriter.Commit", names)
+        rpc = self.span("BatchWrite")
+        self.assertIsNone(rpc.parent)
+        self.assertEqual(rpc.attributes["gcp.firestore.settings.project_id"], "demo-project")
 
     def test_plain_batches_are_not_affected(self) -> None:
         batch = self.db.batch()

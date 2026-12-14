@@ -12,10 +12,12 @@ from google.cloud.firestore_v1.services.firestore.client import FirestoreClient
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.test.test_base import TestBase
 from opentelemetry.trace import SpanKind
+from wrapt import wrap_function_wrapper
 
 from opentelemetry import context, trace
 from opentelemetry.instrumentation import firestore as fs
 from opentelemetry.instrumentation.firestore import FirestoreInstrumentor
+from opentelemetry.instrumentation.firestore._recorder import _with_port
 
 from .fake_firestore import PROJECT, FakeFirestore
 
@@ -98,6 +100,16 @@ class TestDocumentOperations(InstrumentedTestCase):
         ):
             self.assertEqual(self.span(name).attributes["db.collection.name"], "users")
 
+    def test_document_subclass_keeps_collection_name_and_never_leaks_doc_id(self) -> None:
+        class CustomDocumentReference(DocumentReference):
+            pass
+
+        sub_doc = CustomDocumentReference("users", "secret-user-id", client=self.db)
+        sub_doc.get()
+
+        get = self.span("DocumentReference.Get")
+        self.assertEqual(get.attributes["db.collection.name"], "users")
+
     def test_errors_are_recorded_and_reraised_unchanged(self) -> None:
         error = RuntimeError("unavailable")
         self.fake.fail_next["Commit"] = error
@@ -132,13 +144,19 @@ class TestTransactions(InstrumentedTestCase):
         rename(self.db.transaction(), self.db.document("users/alice"))
 
         run = self.span("Transaction.Run")
-        self.assertEqual(run.attributes["gcp.firestore.transaction_type"], "READ_WRITE")
-        self.assertEqual(run.attributes["gcp.firestore.attempts_allowed"], 5)
         self.assertEqual(self.span("Transaction.Get.Document").attributes["gcp.firestore.doc_count"], 1)
         for child in ("BeginTransaction", "Transaction.Get.Document", "Transaction.Commit"):
             self.assertEqual(self.span(child).parent.span_id, run.context.span_id, child)
         self.assertEqual(self.span("Commit").parent.span_id, self.span("Transaction.Commit").context.span_id)
         self.assertEqual(run.events, ())
+
+    def test_transactional_accepts_keyword_transaction_argument(self) -> None:
+        @firestore.transactional
+        def rename(transaction, ref):
+            transaction.update(ref, {"name": ref.get(transaction=transaction).get("name") + "!"})
+
+        rename(transaction=self.db.transaction(), ref=self.db.document("users/alice"))
+        self.assertEqual(self.span("Transaction.Run").kind, SpanKind.INTERNAL)
 
     def test_async_operations_and_deterministic_rpc_child_end(self) -> None:
         async def run_test() -> None:
@@ -159,8 +177,7 @@ class TestTransactions(InstrumentedTestCase):
                 transaction.set(ref, {"name": "Async"}, merge=True)
 
             await update_async(async_db.transaction(), async_db.document("users/alice"))
-            run = self.span("Transaction.Run")
-            self.assertEqual(run.attributes["gcp.firestore.transaction_type"], "READ_WRITE")
+            self.assertEqual(self.span("Transaction.Run").kind, SpanKind.INTERNAL)
             self.assertEqual(
                 self.span("Commit").attributes["gcp.firestore.settings.host"], "firestore.googleapis.com:443"
             )
@@ -195,7 +212,7 @@ class TestTransactions(InstrumentedTestCase):
         self.assertEqual(self.span("Rollback").parent.span_id, rollback.context.span_id)
         self.assertEqual(run.status.status_code, trace.StatusCode.ERROR)
 
-    def test_each_retry_adds_an_event(self) -> None:
+    def test_retried_transaction_commits_nest_under_transaction_run(self) -> None:
         self.fake.fail_next["Commit"] = exceptions.Aborted("contention")
 
         @firestore.transactional
@@ -205,9 +222,12 @@ class TestTransactions(InstrumentedTestCase):
         touch(self.db.transaction(), self.db.document("users/alice"))
 
         run = self.span("Transaction.Run")
-        self.assertEqual([e.name for e in run.events], ["Initiate transaction retry"])
+        commits = [s for s in self.get_finished_spans() if s.name == "Transaction.Commit"]
+        self.assertEqual(len(commits), 2)
+        for commit in commits:
+            self.assertEqual(commit.parent.span_id, run.context.span_id)
 
-    def test_async_retry_adds_an_event(self) -> None:
+    def test_async_retry_commits_nest_under_transaction_run(self) -> None:
         self.fake.fail_next["Commit"] = exceptions.Aborted("contention")
 
         async def run_test() -> None:
@@ -218,7 +238,11 @@ class TestTransactions(InstrumentedTestCase):
             await touch(self.fake.async_client.transaction(), self.fake.async_client.document("users/alice"))
 
         asyncio.run(run_test())
-        self.assertEqual([e.name for e in self.span("Transaction.Run").events], ["Initiate transaction retry"])
+        run = self.span("Transaction.Run")
+        commits = [s for s in self.get_finished_spans() if s.name == "Transaction.Commit"]
+        self.assertEqual(len(commits), 2)
+        for commit in commits:
+            self.assertEqual(commit.parent.span_id, run.context.span_id)
 
 
 class TestOptions(InstrumentedTestCase):
@@ -230,152 +254,6 @@ class TestOptions(InstrumentedTestCase):
         get = self.span("DocumentReference.Get")
         self.assertEqual(get.attributes["gcp.firestore.document_path"], "users/alice")
         self.assertEqual(get.attributes["peer.service"], "firestore-main")
-
-
-class TestRpcsAsEvents(InstrumentedTestCase):
-    options: ClassVar[dict[str, Any]] = {"rpc_spans": "event"}
-
-    def test_rpcs_become_events_on_the_operation_span(self) -> None:
-        self.db.collection("users").get()
-        self.db.document("users/alice").set({"name": "A"})
-
-        self.assertEqual(
-            sorted(s.name for s in self.get_finished_spans()),
-            ["Batch.Commit", "DocumentReference.Set", "Query.Get"],
-        )
-        self.assertEqual(
-            [e.name for e in self.span("Query.Get").events],
-            [
-                "Firestore.RunQuery: Start",
-                "Firestore.RunQuery: First response received",
-                "Firestore.RunQuery: Completed",
-            ],
-        )
-        self.assertEqual(self.span("Query.Get").events[-1].attributes["gcp.firestore.response_count"], 1)
-        self.assertEqual(
-            [e.name for e in self.span("Batch.Commit").events],
-            ["Firestore.Commit: Start", "Firestore.Commit: Completed"],
-        )
-
-    def test_aborted_stream_does_not_emit_completed_event(self) -> None:
-        stream = self.db.collection("users").stream()
-        next(stream)
-        stream.close()
-
-        names = [e.name for e in self.span("Query.Get").events]
-        self.assertIn("Firestore.RunQuery: Start", names)
-        self.assertNotIn("Firestore.RunQuery: Completed", names)
-
-    def test_async_rpcs_as_events_and_aborted_async_stream(self) -> None:
-        async def run_test() -> None:
-            async_db = self.fake.async_client
-            await async_db.collection("users").get()
-            await async_db.document("users/alice").set({"name": "A"})
-
-            self.assertEqual(
-                sorted(s.name for s in self.get_finished_spans()),
-                ["Batch.Commit", "DocumentReference.Set", "Query.Get"],
-            )
-            self.assertEqual(
-                [e.name for e in self.span("Query.Get").events],
-                [
-                    "Firestore.RunQuery: Start",
-                    "Firestore.RunQuery: First response received",
-                    "Firestore.RunQuery: Completed",
-                ],
-            )
-            self.assertEqual(self.span("Query.Get").events[-1].attributes["gcp.firestore.response_count"], 1)
-            self.assertEqual(
-                [e.name for e in self.span("Batch.Commit").events],
-                ["Firestore.Commit: Start", "Firestore.Commit: Completed"],
-            )
-
-            self.memory_exporter.clear()
-            stream = async_db.collection("users").stream()
-            await stream.__anext__()
-            await stream.aclose()
-
-            names = [e.name for e in self.span("Query.Get").events]
-            self.assertIn("Firestore.RunQuery: Start", names)
-            self.assertIn("Firestore.RunQuery: First response received", names)
-            self.assertNotIn("Firestore.RunQuery: Completed", names)
-
-        asyncio.run(run_test())
-
-
-class TestHooks(InstrumentedTestCase):
-    seen: ClassVar[list[tuple[str, Any]]] = []
-
-    @staticmethod
-    def request_hook(span, instance, args, kwargs):
-        TestHooks.seen.append(("request", type(instance).__name__))
-        span.set_attribute("app.hooked", True)
-
-    @staticmethod
-    def response_hook(span, instance, result):
-        TestHooks.seen.append(("response", type(result).__name__))
-
-    options: ClassVar[dict[str, Any]] = {"request_hook": request_hook, "response_hook": response_hook}
-
-    def test_hooks_see_the_span_and_the_receiver(self) -> None:
-        TestHooks.seen.clear()
-        self.db.document("users/alice").get()
-
-        self.assertEqual(
-            TestHooks.seen,
-            [("request", "DocumentReference"), ("response", "DocumentSnapshot")],
-        )
-        self.assertTrue(self.span("DocumentReference.Get").attributes["app.hooked"])
-
-    def test_hooks_run_for_transaction_run_and_bulk_writer_commit(self) -> None:
-        TestHooks.seen.clear()
-
-        @firestore.transactional
-        def noop(tx):
-            tx.set(self.db.document("users/alice"), {"name": "A"})
-
-        noop(self.db.transaction())
-
-        writer = self.db.bulk_writer()
-        writer.set(self.db.document("users/bob"), {"name": "B"})
-        writer.close()
-
-        self.assertIn(("request", "_Transactional"), TestHooks.seen)
-        self.assertIn(("request", "BulkWriteBatch"), TestHooks.seen)
-        self.assertTrue(self.span("Transaction.Run").attributes["app.hooked"])
-        self.assertTrue(self.span("BulkWriter.Commit").attributes["app.hooked"])
-
-    def test_hooks_run_for_async_calls_and_transactions(self) -> None:
-        TestHooks.seen.clear()
-
-        async def run_test() -> None:
-            async_db = self.fake.async_client
-            await async_db.document("users/alice").get()
-
-            @firestore.async_transactional
-            async def touch(tx):
-                tx.set(async_db.document("users/alice"), {"name": "Async"})
-
-            await touch(async_db.transaction())
-
-        asyncio.run(run_test())
-
-        self.assertEqual(TestHooks.seen[0], ("request", "AsyncDocumentReference"))
-        self.assertEqual(TestHooks.seen[1], ("response", "DocumentSnapshot"))
-        self.assertIn(("request", "_AsyncTransactional"), TestHooks.seen)
-        self.assertTrue(self.span("DocumentReference.Get").attributes["app.hooked"])
-        self.assertTrue(self.span("Transaction.Run").attributes["app.hooked"])
-
-
-class TestBrokenHook(InstrumentedTestCase):
-    @staticmethod
-    def broken(*_args):
-        raise ValueError("bug in user code")
-
-    options: ClassVar[dict[str, Any]] = {"request_hook": broken}
-
-    def test_a_failing_hook_does_not_break_the_call(self) -> None:
-        self.assertTrue(self.db.document("users/alice").get().exists)
 
 
 class TestManualApi(InstrumentedTestCase):
@@ -467,3 +345,36 @@ class TestLifecycle(TestBase):
         self.assertIs(FirestoreClient.commit, original_commit)
         FakeFirestore().client.document("users/alice").get()
         self.assertEqual(len(self.get_finished_spans()), 0)
+
+    def test_uninstrument_disables_old_wrappers_under_third_party_wrapt(self) -> None:
+        original_get = DocumentReference.get
+        FirestoreInstrumentor().instrument(tracer_provider=self.tracer_provider)
+        try:
+            wrap_function_wrapper(DocumentReference, "get", lambda w, _i, a, k: w(*a, **k))
+            FirestoreInstrumentor().uninstrument()
+
+            FakeFirestore().client.document("users/alice").get()
+            self.assertEqual(len(self.get_finished_spans()), 0)
+
+            FirestoreInstrumentor().instrument(tracer_provider=self.tracer_provider)
+            FakeFirestore().client.document("users/alice").get()
+            gets = [s for s in self.get_finished_spans() if s.name == "DocumentReference.Get"]
+            self.assertEqual(len(gets), 1)
+        finally:
+            FirestoreInstrumentor().uninstrument()
+            DocumentReference.get = original_get  # type: ignore[method-assign]
+
+    def test_with_port_normalizes_ipv4_ipv6_schemes_and_unix(self) -> None:
+        self.assertIsNone(_with_port(None))
+        self.assertIsNone(_with_port(""))
+        self.assertIsNone(_with_port("https://"))
+        self.assertIsNone(_with_port("user@"))
+        self.assertEqual(_with_port("unix:/tmp/firestore.sock"), "unix:/tmp/firestore.sock")
+        self.assertEqual(_with_port("UNIX:/tmp/firestore.sock"), "UNIX:/tmp/firestore.sock")
+        self.assertEqual(_with_port("firestore.googleapis.com"), "firestore.googleapis.com:443")
+        self.assertEqual(_with_port("127.0.0.1:8086"), "127.0.0.1:8086")
+        self.assertEqual(_with_port("https://user@firestore.googleapis.com/path?q=1#f"), "firestore.googleapis.com:443")
+        self.assertEqual(_with_port("[::1]"), "[::1]:443")
+        self.assertEqual(_with_port("[::1]:8086"), "[::1]:8086")
+        self.assertEqual(_with_port("http://[::1]:8086/path"), "[::1]:8086")
+        self.assertEqual(_with_port("::1"), "[::1]:443")

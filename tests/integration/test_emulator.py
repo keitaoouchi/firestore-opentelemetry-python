@@ -142,20 +142,16 @@ async def test_async_reads_writes_and_transactions(exporter, collection_id):
     ]
 
 
-def test_bulk_writer_batches_keep_their_parent(exporter, collection_id):
+def test_bulk_writer_batches_emit_batch_write_rpcs_only(exporter, collection_id):
     db = firestore.Client(project=PROJECT)
-    tracer = TracerProvider().get_tracer(__name__)  # a separate provider: only the parent's ID matters
-    with tracer.start_as_current_span("import") as parent:
-        writer = db.bulk_writer()
-        for i in range(25):  # more than one batch of 20
-            writer.set(db.collection(collection_id).document(f"d{i}"), {"i": i})
-        writer.close()
+    writer = db.bulk_writer()
+    for i in range(25):  # more than one batch of 20
+        writer.set(db.collection(collection_id).document(f"d{i}"), {"i": i})
+    writer.close()
 
     lines = tree(exporter)
-    assert lines.count("? > BulkWriter.Commit") == 2
-    assert lines.count("BulkWriter.Commit > BatchWrite") == 2
-    commits = [s for s in exporter.get_finished_spans() if s.name == "BulkWriter.Commit"]
-    assert {c.parent.span_id for c in commits} == {parent.get_span_context().span_id}
+    assert lines.count("- > BatchWrite") == 2
+    assert not any("BulkWriter.Commit" in line for line in lines)
 
 
 def test_vector_queries_get_rpc_spans_only(exporter, collection_id):
