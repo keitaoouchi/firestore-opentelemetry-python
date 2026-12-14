@@ -4,7 +4,7 @@ All notable changes to this package are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-14
 
 ### Removed
 
@@ -16,6 +16,9 @@ and this package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Isolated async stream context handling via `contextvars.copy_context()` so tokens never cross
+  `await` boundaries, plus `StreamGenerator`/`AsyncStreamGenerator` explain metrics support and
+  deterministic RPC span cleanup when `Client.get_all()` / `AsyncClient.get_all()` closes early.
 - Per-generation patch deactivation so `uninstrument()` disables old recorders even when other
   `wrapt` wrappers sit above them.
 - Synchronous argument validation on `FirestoreAsyncClient` streaming methods before returning
@@ -32,4 +35,5 @@ and this package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names and `gcp.firestore.*` attributes of the official Java and Node.js clients.
 - Registered as the `firestore` entry point, so `opentelemetry-instrument` picks it up.
 
+[0.2.0]: https://github.com/keitaoouchi/firestore-opentelemetry/compare/python/v0.1.0...python/v0.2.0
 [0.1.0]: https://github.com/keitaoouchi/firestore-opentelemetry/releases/tag/python/v0.1.0
